@@ -41,6 +41,9 @@ int main() {
     }
     auto module = module_result.unwrap();
 
+
+
+
     auto log_function_type = wasmtime::FuncType({wasmtime::ValKind::I32, wasmtime::ValKind::I32}, {});
 
     auto log_func = wasmtime::Func::wrap(store, [](wasmtime::Caller caller, int32_t msg_ptr, int32_t msg_len) -> std::monostate{
@@ -63,7 +66,22 @@ int main() {
             return std::monostate{};
         
         });
-    
+
+    std::vector<wasmtime::Extern> imports = { log_func };
+
+    auto Instance = wasmtime::Instance::create(store, module, imports).unwrap();
+    auto init_func = std::get<wasmtime::Func>(*Instance.get(store, "init"));
+
+    // This creates the typed wrapper
+    auto typed_func = init_func.typed<std::tuple<>, std::monostate>(store).unwrap();
+
+    // This actually calls the function
+    auto call_result = typed_func.call(store, std::tuple<>());
+    if (!call_result) {
+        std::cerr << "Function call failed!" << std::endl;
+        return 1;
+    }
+
     return 0;
     
 }
