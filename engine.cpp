@@ -1,5 +1,5 @@
-#include <wasmtime.hh>
 
+#include "third_party_libraries/wasmtime/crates/c-api/include/wasmtime.hh"
 #include <iostream>
 #include <fstream>
 #include <vector>
@@ -13,10 +13,10 @@ std::vector<uint8_t> read_wasm_file(const char* path) {
         std::cerr << "Failed to open: " << path << std::endl;
         exit(1);
     }
-    
+
     size_t size = file.tellg();
     file.seekg(0);
-    
+
     std::vector<uint8_t> buffer(size);
     file.read(reinterpret_cast<char*>(buffer.data()), size);
     return buffer;
@@ -29,7 +29,7 @@ int main() {
 
 
     std::cout << "=== Prime Engine - WASM Module Test ===\n";
-    
+
     // Load the physics module
     auto wasm_bytes = read_wasm_file("testing.pe.wasm");
 
@@ -52,19 +52,19 @@ int main() {
                 std::cout << "[WASM LOG]: (no memory)\n";
                 return std::monostate{};
             }
-            
+
             auto memory = std::get_if<wasmtime::Memory>(&(*memory_export));
             if (!memory) {
                 std::cout << "[WASM LOG]: (invalid memory)\n";
                 return std::monostate{};
             }
-        
+
             auto data = memory->data(caller);
             std::string msg(reinterpret_cast<const char*>(data.data() + msg_ptr), msg_len);
             std::cout << "[WASM LOG]: " << msg << std::endl;
-        
+
             return std::monostate{};
-        
+
         });
 
     std::vector<wasmtime::Extern> imports = { log_func };
@@ -83,5 +83,5 @@ int main() {
     }
 
     return 0;
-    
+
 }
