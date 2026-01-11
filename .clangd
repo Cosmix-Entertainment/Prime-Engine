@@ -1,3 +1,0 @@
-CompileFlags:
-  Add:
-    - -Ithird_party_libraries/wasmtime/crates/c-api/include

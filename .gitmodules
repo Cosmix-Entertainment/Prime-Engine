@@ -1,3 +1,3 @@
-[submodule "third_party_libraries/wasmtime"]
-	path = third_party_libraries/wasmtime
-	url = https://github.com/bytecodealliance/wasmtime.git
+[submodule "third_party_libraries/SDL"]
+	path = third_party_libraries/SDL
+	url = https://github.com/libsdl-org/SDL.git
