@@ -3,17 +3,23 @@
 
 #include <iostream>
 
+#include <string>
+
+#include "../Proto/Proto.h"
 
 class Exposed {
 
-    char* name;
+    std::string name = "DEFAULT";
 
-    const char* UUID;
-    Exposed();
-    virtual void Setup();
+    std::string UUID = "76f02358-482f-4d3a-a386-aff570f3d2c7";
+    
+    protected:
+        void SetName(std::string name);
     
     public:
-    void TriggerCall(const char* msg);
+        Exposed();
+        ~Exposed();
+        void TriggerCall(std::string msg);
 
 
 

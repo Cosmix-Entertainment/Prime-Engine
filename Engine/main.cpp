@@ -1,10 +1,9 @@
 
-#include "../third_party_libraries/SDL/include/SDL3/SDL.h"
+#include "Exposed/Exposed.h"
 
-#include "../third_party_libraries/glad/include/glad/glad.h"
-
+#include "Exposed/BuiltIn/Window_Exposed.h"
 
 int main() {
-    
+    Window win;
     return 0;
 }
