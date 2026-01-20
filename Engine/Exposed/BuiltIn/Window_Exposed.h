@@ -2,17 +2,19 @@
 #pragma once
 
 
-#include "../Exposed.h"
+#include "../Proto/Proto.h"
+
+#include "../../Platform/Linux/platform.h"
 
 
-
-
-class Window : public Exposed {
+class TLWindow : public Exposed {
     
     const char* name;
+    private:
+        Window *newWin;
     public:
-        Window();
-        ~Window();
+        TLWindow();
+        ~TLWindow();
 };
 
-PRM_RegisterClass(Window)
+

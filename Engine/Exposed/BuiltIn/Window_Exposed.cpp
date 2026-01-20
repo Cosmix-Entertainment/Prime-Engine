@@ -2,11 +2,13 @@
 #include "Window_Exposed.h"
 
 
-Window::Window() {
+TLWindow::TLWindow() {
     Exposed::SetName("Window");
+    newWin = create_window("sup brotha", 500, 500, 250, 250, 250);
 };
 
-Window::~Window() {
-
+TLWindow::~TLWindow() {
+    destroy_window(newWin);
 };
 
+PRM_RegisterClass(TLWindow)
