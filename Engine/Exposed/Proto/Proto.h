@@ -9,7 +9,7 @@
 #include <functional>
 #include <unordered_map>
 #include <memory>
-
+#include <list>
 
 class Exposed {
 
@@ -24,15 +24,19 @@ class Exposed {
         Exposed();
         ~Exposed();
         void TriggerCall(std::string msg);
+        void update();
 };
 
 std::string generateUUIDv4();
 
 struct exposedDB {
     inline static std::unordered_map<std::string, std::function<std::unique_ptr<Exposed>()>> data;
+    inline static std::list<std::unique_ptr<Exposed>> View;
 };
 
 void CreateExposed();
+
+void Update();
 
 #define PRM_RegisterClass(ClassName) \
     inline bool ClassName##PrimeConstructor = []{\

@@ -17,6 +17,10 @@ Exposed::~Exposed() {
     TriggerCall("Deleted");
 }
 
+void Exposed::update() {
+    TriggerCall("Updated");
+}
+
 void Exposed::SetName(std::string SetName) {
     name = SetName;
 
@@ -27,7 +31,14 @@ void Exposed::SetName(std::string SetName) {
 void CreateExposed() {
     auto construct = exposedDB::data["TLWindow"];
     auto obj = construct();
+    exposedDB::View.push_back(std::move(obj));
 
+}
+
+void Update() {
+    for (const auto& ptr : exposedDB::View) {
+        ptr->update();
+    }
 }
 
 std::string generateUUIDv4() {

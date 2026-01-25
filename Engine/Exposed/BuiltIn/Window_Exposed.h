@@ -15,6 +15,7 @@ class TLWindow : public Exposed {
     public:
         TLWindow();
         ~TLWindow();
+        void update();
 };
 
 
