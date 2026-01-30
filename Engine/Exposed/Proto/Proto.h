@@ -10,6 +10,7 @@
 #include <unordered_map>
 #include <memory>
 #include <list>
+#include <chrono>
 
 class Exposed {
 
@@ -21,20 +22,30 @@ class Exposed {
         void SetName(std::string name);
     
     public:
+    bool queue_deletion = false;
         Exposed();
-        ~Exposed();
+        virtual ~Exposed();
         void TriggerCall(std::string msg);
-        void update();
+        virtual void update();
 };
+
+std::string GetTime();
 
 std::string generateUUIDv4();
 
-struct exposedDB {
-    inline static std::unordered_map<std::string, std::function<std::unique_ptr<Exposed>()>> data;
-    inline static std::list<std::unique_ptr<Exposed>> View;
+struct ProtoInfo {
+    inline static int cycle = 0;
+    inline static bool ProtoDoingCycle = true;
 };
 
-void CreateExposed();
+struct exposedDB {
+    inline static std::unordered_map<std::string, std::function<std::unique_ptr<Exposed>()>>& GetData();
+    inline static std::vector<std::unique_ptr<Exposed>> View;
+};
+
+void RequestCreate(const char* what, const char* where);
+
+void RegistryShutdown();
 
 void Update();
 
@@ -42,6 +53,6 @@ void Update();
     inline bool ClassName##PrimeConstructor = []{\
     exposedDB::data[#ClassName] = []() -> std::unique_ptr<Exposed> { \
         return std::make_unique<ClassName>();}; \
-    std::cout << "<Prime>[Sys: Register](Registered class '" << #ClassName << "')" << std::endl; \
+    std::cout << "[" << GetTime() <<"] [Register] [Registering Class '" << #ClassName << "']" << std::endl; \
     return true; \
     }();

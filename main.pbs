@@ -1,0 +1,6 @@
+
+include directory "third_party_libraries/glad/include"
+include file "Compiled/Glad/glad.o"
+include file "Engine/main.cpp"
+
+using "Engine/Engine.pbs"

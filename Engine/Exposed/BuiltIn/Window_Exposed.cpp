@@ -12,6 +12,9 @@ TLWindow::~TLWindow() {
 };
 
 void TLWindow::update() {
+    if (newWin->should_close) {
+        queue_deletion = true;
+    }
     render_window(newWin);
 }
 
