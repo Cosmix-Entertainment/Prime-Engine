@@ -1,6 +1,8 @@
 
 #include "Exposed/BuiltIn/Window_Exposed.h"
 
+#include "Exposed/BuiltIn/Transform/Transform.h"
+
 #include <chrono>
 #include <thread>
 

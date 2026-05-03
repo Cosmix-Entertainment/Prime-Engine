@@ -29,7 +29,7 @@ Exposed::~Exposed() {
 }
 
 void Exposed::update() {
-    // TriggerCall("Updated");
+    TriggerCall("Updated");
 }
 
 void Exposed::SetName(std::string SetName) {
@@ -39,34 +39,38 @@ void Exposed::SetName(std::string SetName) {
     TriggerCall(msg);
 }
 
-void RequestCreate( const char* what, const char* where) {
-    auto construct = exposedDB::data[what];
+void RequestCreate(const char* what, const char* where) {
+    auto it = exposedDB::GetData().find(what);
+    if (it == exposedDB::GetData().end() || !it->second) {
+        printf("[%s] [ProtoRuntime] [Error: No Constructor Found For '%s']\n", GetTime().c_str(), what);
+        return;
+    }
 
     printf("[%s] [ProtoRuntime] [Create Request Received From '%s']\n", GetTime().c_str(), where);
     printf("[%s] [ProtoRuntime] [Created '%s']\n", GetTime().c_str(), what);
-    auto obj = construct();
-    exposedDB::View.push_back(std::move(obj));
-
+    
+    auto obj = it->second();
+    exposedDB::GetView().push_back(std::move(obj));
 }
 
 void RegistryShutdown() {
-    for (auto it = exposedDB::data.begin(); it != exposedDB::data.end();) {
+    for (auto it = exposedDB::GetData().begin(); it != exposedDB::GetData().end();) {
         printf("[%s] [Register] [Unregistering '%s']\n", GetTime().c_str(), it->first.c_str());
-        it = exposedDB::data.erase(it);
+        it = exposedDB::GetData().erase(it);
     }
 }
 
 void Update() {
     // std::cout << "<Prime>[Sys: ProtoRuntime](Engine Update Cycle {" << ProtoInfo::cycle <<"} sent update information to runtime instance .log file)" << std::endl;
 
-    if (exposedDB::View.size() == 0) {
+    if (exposedDB::GetView().size() == 0) {
         ProtoInfo::ProtoDoingCycle = false;
         printf("[%s] [ProtoRuntime] [Engine Shutdown]\n", GetTime().c_str());
     }
 
-for (auto iterator = exposedDB::View.begin(); iterator != exposedDB::View.end(); ) {
+for (auto iterator = exposedDB::GetView().begin(); iterator != exposedDB::GetView().end(); ) {
     if ((*iterator)->queue_deletion) {
-        iterator = exposedDB::View.erase(iterator); // returns next iterator
+        iterator = exposedDB::GetView().erase(iterator); // returns next iterator
     } else {
         (*iterator)->update();
         ++iterator;
