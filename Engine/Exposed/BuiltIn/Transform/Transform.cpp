@@ -1,16 +1,14 @@
 
-#include "Transform.h"
+#include "Transform.hpp"
 
 Transform::Transform() {
 
 }
 
 Transform::~Transform() {
-
+    TriggerCall("deleted");
 }
 
 void Transform::update() {
-    TriggerCall("Update");
 }
 
-PRM_RegisterClass(Transform)

@@ -44,3 +44,20 @@
 
 # debug information files
 *.dwo
+
+# PBS run logs
+logs/
+
+# PBS build output
+bin/
+
+# PBS-generated shader headers (regenerated from .slang on every build)
+Generated/
+
+# Python bytecode from PBS
+__pycache__/
+
+# SDL3 proof: compiled artefacts. The .slang source and proof.cpp are tracked;
+# the SPIR-V and the binary are build outputs.
+Tests/SDLProof/*.spv
+Tests/SDLProof/proof

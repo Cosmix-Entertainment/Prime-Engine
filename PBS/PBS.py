@@ -4,13 +4,27 @@ from datetime import datetime
 
 from pathlib import *
 
+import argparse
+
+import os
+
+import pty
+
+import re
+
 import subprocess
 
 import platform
 
-required_libraries = ["wayland-client", "wayland-egl", "EGL", "decor-0"]
+required_libraries = ["SDL3"]
 
-project_dir: Path = None
+arguments = argparse.ArgumentParser(description="Prime's Build System")
+
+arguments.add_argument("--WithExecute", action="store_true")
+args = arguments.parse_args()
+# Where the project lives. Set once here so the log can be opened before the
+# very first message is printed (otherwise "Collecting Files" would be missed).
+project_dir: Path = Path(__file__).resolve().parent.parent
 
 included_directories = []
 
@@ -18,12 +32,90 @@ included_files = []
 
 ANSI_CYAN = '\033[36m'
 ANSI_RESET = '\033[0m'
+
+# ANSI escape sequences (the colour codes above, plus anything a compiler or
+# the engine emits). They are stripped before writing to the log so the file
+# stays readable plain text, while the terminal keeps its colours.
+ANSI_PATTERN = re.compile(r'\x1b\[[0-9;]*[A-Za-z]')
+
+log_file = None
+
+log_path: Path = None
+
 def get_timestamp():
     now = datetime.now()
     return now.strftime("%I:%M:%S.%f")[:-3] + now.strftime(" %p")
 
+def open_log():
+    """Create logs/ if needed and open one log file for this run."""
+    global log_file, log_path
+    logs_dir = project_dir / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    # Sortable, filesystem-safe: 2026-11-15_16-58-31.log
+    log_path = logs_dir / (datetime.now().strftime("%Y-%m-%d_%H-%M-%S") + ".log")
+    log_file = log_path.open("w", encoding="utf-8")
+
+def emit(text: str):
+    """Print one line to the terminal AND copy it to the log file."""
+    # flush=True matters: if stdout is a file or a pipe (redirected, or piped
+    # into `tee`), Python block-buffers it, so nothing would appear until the
+    # process exits. One flush per line keeps it live in every case.
+    print(text, flush=True)
+    if log_file:
+        log_file.write(ANSI_PATTERN.sub("", text) + "\n")
+        # Flush every line so the log is live: you can `tail -f` it while the
+        # engine runs, and a crash cannot swallow the last messages.
+        log_file.flush()
+
 def output(log: str):
-    print(f"[{get_timestamp()}]{ANSI_CYAN} [Prime Build System] [INFO] [{log}]{ANSI_RESET}")
+    emit(f"[{get_timestamp()}]{ANSI_CYAN} [Prime Build System] [INFO] [{log}]{ANSI_RESET}")
+
+def run_logged(command, label: str) -> int:
+    """Run a command, streaming its output live to the terminal and the log.
+
+    Why a pty instead of a pipe: a program writing to a pipe gets a 4 KB
+    buffer, so nothing appears until it exits. A program writing to a
+    terminal gets line buffering, so every printf shows up immediately -
+    which is what you want for engine logs. The child cannot tell the
+    difference between this pty and a real terminal.
+    """
+    # Accept either a list of args or a bare path (a Path is not iterable,
+    # so it has to be wrapped before the join below).
+    if isinstance(command, (str, Path)):
+        argv = [str(command)]
+    else:
+        argv = [str(part) for part in command]
+
+    master_fd, slave_fd = pty.openpty()
+    proc = subprocess.Popen(
+        argv,
+        stdin=subprocess.DEVNULL,
+        stdout=slave_fd,
+        stderr=slave_fd,
+    )
+    os.close(slave_fd)  # the child holds its own copy; we only keep the master
+
+    pending = ""
+    while True:
+        try:
+            chunk = os.read(master_fd, 4096)
+        except OSError:
+            break  # the child closed its end of the terminal
+        if not chunk:
+            break
+        pending += chunk.decode("utf-8", errors="replace")
+        # A read can end mid-line, so only emit complete lines and carry the
+        # remainder over to the next read.
+        while "\n" in pending:
+            line, pending = pending.split("\n", 1)
+            emit(line.rstrip("\r"))
+    if pending:
+        emit(pending.rstrip("\r"))
+
+    os.close(master_fd)
+    return proc.wait()
+
+open_log()
 
 output("Collecting Files")
 
@@ -32,9 +124,6 @@ def string_to_rel(file: str) -> str:
     return str(path_string.relative_to(project_dir))
 
 def scan_project_dir():
-    global project_dir
-    project_dir = Path(__file__).parent.parent
-    project_dir = project_dir.resolve()
     output(f"Project Dir Is {str(project_dir)}")
     for item in project_dir.iterdir():
         if item.suffix == ".pbs":
@@ -97,9 +186,21 @@ def execute(tokens: list[str], base_dir: Path):
 
 scan_project_dir()
 
+# Shaders first: the engine #includes the generated headers, so they must exist
+# before g++ runs. A failure here stops the build rather than letting the
+# compiler report a missing header.
+import Shaders
+
+output("Compiling Shaders")
+if not Shaders.build_all_shaders(project_dir, run_logged, emit):
+    output("Error Compiling Shaders")
+    output(f"Log Written To {log_path}")
+    log_file.close()
+    raise SystemExit(1)
+
 output("Building Started")
 
-command = ["g++"]
+command = ["g++", "-std=c++26","-freflection"]
 
 for each in included_files:
     command.append(f"{each}")
@@ -109,12 +210,25 @@ for each in required_libraries:
 
 for each in included_directories:
     command.append(f"-I{each}")
+output_binary = project_dir / "bin" / "PrimeEngine"
+# g++ will not create a missing output directory, so make it here. Without this
+# a fresh clone fails at link with "cannot open output file".
+output_binary.parent.mkdir(parents=True, exist_ok=True)
+output(f"Binary {output_binary}")
+command += ["-o", str(output_binary)]
 
-command.append("-o PrimeEngine")
-error = subprocess.run(command)
+# Both the compiler and the engine stream through run_logged, so warnings,
+# errors and every engine printf land in the log in the order they happened.
+compile_code = run_logged(command, "compile")
 
-if error.returncode == 0:
-    output("Starting Engine Within (DEBUG) Mode")
-    subprocess.run(['./PrimeEngine'])
+if compile_code == 0:
+    if args.WithExecute:
+        output("Starting Engine Within (DEBUG) Mode")
+        engine_code = run_logged(output_binary, "engine")
+        output(f"Engine Exited With Code {engine_code}")
 else:
     output("Error Compiling")
+    output(f"Compiler Exited With Code {compile_code}")
+
+output(f"Log Written To {log_path}")
+log_file.close()

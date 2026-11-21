@@ -1,9 +1,9 @@
 
 #pragma once
 
-#include "../../Proto/Proto.h"
+#include "../../Proto/Proto.hpp"
 
-class Transform : public Exposed {
+PrimeExposed(Transform, Exposed) {
     
     const char* name;
 

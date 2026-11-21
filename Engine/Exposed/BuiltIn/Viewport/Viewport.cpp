@@ -1,5 +1,5 @@
 
-#include "Viewport.h"
+#include "Viewport.hpp"
 
 Viewport::Viewport() {
 
@@ -13,4 +13,3 @@ void Viewport::update() {
 
 }
 
-PRM_RegisterClass(Viewport)

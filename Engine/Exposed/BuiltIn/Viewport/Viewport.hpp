@@ -1,9 +1,9 @@
 
 #pragma once
 
-#include "../../Proto/Proto.h"
+#include "../../Proto/Proto.hpp"
 
-class Viewport : public Exposed {
+PrimeExposed(Viewport, Exposed) {
     const char* name;
     public:
         Viewport();
