@@ -1,10 +1,9 @@
 
 #pragma once
 
-#include "../../Proto/Proto.hpp"
+#include "../../../Core/Runtime/runtime.hpp"
 
 PrimeExposed(Viewport, Exposed) {
-    const char* name;
     public:
         Viewport();
         virtual ~Viewport();

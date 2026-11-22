@@ -1,0 +1,6 @@
+
+# Mesh data + loaders. Pure data - no GPU, no nodes, no SDL.
+include file "Loaders/ObjLoader.cpp"
+
+# MeshResource owns the GPU buffers and the cache shares them.
+include file "MeshResource.cpp"

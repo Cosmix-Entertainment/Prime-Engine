@@ -1,6 +1,6 @@
 #pragma once
 
-#include "../Proto/Proto.hpp"
+#include "../../Core/Runtime/runtime.hpp"
 
 // Anything that can put pixels on a screen.
 //
@@ -9,7 +9,7 @@
 // ---------------------------------------------------------------------------
 // Exposed is the object system - identity, ownership, ticking, events. It has
 // no business knowing what a camera matrix is. Splitting draw() out here means
-// Proto.hpp contains no rendering concepts at all: no Mat4, no math.h, no GPU.
+// Runtime.hpp contains no rendering concepts at all: no Mat4, no math.h, no GPU.
 // A node that only simulates (a timer, a state machine) inherits Exposed and is
 // never asked to draw.
 //
@@ -85,6 +85,16 @@ struct FrameContext {
 // Note this does make VI3D factory-constructible. That is harmless (it is a
 // valid Exposed with a working default draw()), but if you ever want to forbid
 // it, the fix is a protected constructor rather than dropping registration.
+// Back to inheriting Exposed directly.
+//
+// It briefly inherited Transform3D, so every drawable WAS a transform. That was
+// wrong: a Transform3D is a COMPONENT, not a kind of drawable. A mesh is not a
+// position - it HAS one. Inheriting it meant "mesh is-a transform", which made
+// it impossible to give a mesh a transform that is a sibling component, and
+// impossible to compose a parent's transform with a child's.
+//
+// Now a drawable owns its Transform3D as a CHILD (see Mesh::OnReady), and
+// reaches it through a Handle.
 PrimeExposedQuiet(VisualInstance3D, Exposed) {
     public:
         VisualInstance3D();

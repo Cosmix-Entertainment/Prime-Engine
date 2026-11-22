@@ -47,8 +47,8 @@ class ShaderProgram {
 
         // How many floats per vertex, and how many attributes. Needed to build
         // the vertex input state.
-        int floatsPerVertex = 3;
-        int attributeCount = 1;
+        Uint32 vertexStride = 0;
+        Uint32 attributeCount = 0;
 
         bool buildStages(const unsigned char* vsCode, size_t vsSize,
                          const unsigned char* fsCode, size_t fsSize,
@@ -70,7 +70,9 @@ class ShaderProgram {
         bool create(SDL_GPUDevice* dev,
                     const unsigned char* vsCode, size_t vsSize,
                     const unsigned char* fsCode, size_t fsSize,
-                    int floatsPerVertex, int attributeCount,
+                    Uint32 vertexStride,
+                    const SDL_GPUVertexAttribute* attributes,
+                    Uint32 attributeCount,
                     SDL_GPUTextureFormat colorFormat,
                     SDL_GPUTextureFormat depthFormat,
                     const char* debugName);

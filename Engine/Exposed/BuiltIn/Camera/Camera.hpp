@@ -1,8 +1,8 @@
 #pragma once
 
-#include "../../Proto/Proto.hpp"
+#include "../../../Core/Runtime/runtime.hpp"
 
-#include "../../../Rendering/math.h"
+#include "../../../Core/Math/math.h"
 
 // A perspective camera, as an Exposed node.
 //

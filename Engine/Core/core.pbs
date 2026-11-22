@@ -1,4 +1,21 @@
 
-include file "Exposed.cpp"
-include file "Registry.cpp"
-include file "Reflection.cpp"
+using "OS/OS.pbs"
+
+# Logging.
+include file "Log/Engine.cpp"
+
+# Types: the value types the engine can carry (Variant is header-only).
+# Exposed: the node base and its subsystems (Handle = node identity).
+include file "Exposed/subsystems/Handle.cpp"
+include file "Exposed/Exposed.cpp"
+
+# Registry: the class database and the reflection that fills it.
+include file "Registry/Registry.cpp"
+include file "Registry/Reflection.cpp"
+
+# Runtime: the tree, the frame loop, events, and binding.
+include file "Runtime/Events/Events.cpp"
+include file "Runtime/Binding/Binding.cpp"
+
+# Resources: plain data and the loaders that fill it.
+using "Resources/resources.pbs"

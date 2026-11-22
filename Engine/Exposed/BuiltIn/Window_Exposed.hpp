@@ -6,7 +6,7 @@
 
 #include "../../Platform/SDL/platform.h"
 
-#include "../../Rendering/math.h"
+#include "../../Core/Math/math.h"
 
 // The resize event, declared here so every module that includes this header
 // shares the same EventType object - and therefore the same registry id.
@@ -84,6 +84,16 @@ PrimeExposed(TLWindow, VisualInstance3D) {
         // to walk the tree, and the platform layer must stay ignorant of
         // Exposed. A window already owns that walk, so it is the right home.
         int debugCountDrawnPixels();
+
+        // DEBUG: count how many DISTINCT bright values the drawn pixels have.
+        //
+        // WHY THIS PROVES SHADING: if normals are not reaching the fragment
+        // shader, every fragment computes the same dot product and the whole
+        // cube is one flat colour - distinct values = 1. A faceted cube lit by
+        // one directional light shows a different brightness per face, so a
+        // working normal attribute gives several distinct values. Returns -1 on
+        // failure.
+        int debugCountDistinctBrightness();
 };
 
 

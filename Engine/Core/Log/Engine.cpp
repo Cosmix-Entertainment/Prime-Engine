@@ -1,0 +1,123 @@
+
+#include "Engine.hpp"
+
+#include "../OS/Time/time.hpp"
+
+#include <cstdio>
+#include <cstdarg>
+
+#include "../../Platform/SDL/platform.h"
+
+// The startup check compares the class database with the reflection table, so
+// both headers are needed here.
+#include "../Registry/Registry.hpp"
+#include "../Registry/Reflection.hpp"
+
+Engine::Engine() {
+
+}
+
+Engine::~Engine() {
+
+}
+
+namespace Prime {
+
+    void log(const char* where, const char* who, const char* msg, ...) {
+        // STEP 1: print the prefix with LITERAL format strings.
+        //
+        // The prefix is assembled from runtime strings (where, who), so it is
+        // printed field by field with %s - never passed as a format itself.
+        // Passing a runtime-built string as printf's format is the classic
+        // "%" injection bug: a stray % in the text makes printf read garbage
+        // off the stack. Doing it this way keeps every format string a literal.
+        std::printf("[%s] ", Time::LongNow().c_str());
+        std::printf("[%s] ", where);
+
+        if (who != nullptr && who[0] != '\0') {
+            std::printf("[%s] ", who);
+        }
+
+        // STEP 2: print the message with the CALLER's format string.
+        //
+        // msg is the format here, not a piece of a larger one. That is what
+        // lets [[gnu::format(printf, 3, 4)]] type-check the call - the
+        // compiler sees msg and the arguments that follow it.
+        //
+        // The brackets around the message are literal text around vprintf, not
+        // part of the format, so a message containing '%' still cannot escape.
+        std::printf("[");
+        std::va_list args;
+        va_start(args, msg);
+        std::vprintf(msg, args);
+        va_end(args);
+        std::printf("]");
+
+        std::printf("\n");
+    }
+
+}
+
+// ---------------------------------------------------------------------------
+// Startup check: do the class database and the reflection table agree?
+// ---------------------------------------------------------------------------
+//
+// WHY THIS EXISTS
+// ---------------
+// A class registers itself from Autoject's static initialiser, which only runs
+// if the class is actually CONSTRUCTED somewhere. A class whose constructor is
+// declared but never defined compiles fine, links fine (nothing constructs it),
+// and then silently never appears in the database - so RequestCreate("Thing")
+// fails at runtime with no clue why.
+//
+// That is not hypothetical: AudioSource3D sat in the tree exactly like that,
+// compiled into the binary, absent from the database, and nothing said so.
+//
+// The check is cheap (a handful of string compares, once, at startup) and turns
+// a silent runtime failure into a named warning at the moment the engine comes
+// up.
+static void checkRegistriesAgree() {
+    // Both tables should hold exactly the same classes: Autoject registers the
+    // factory, registerType<T>() registers the fields, and both run from the
+    // same static initialiser. If one is missing, something did not run.
+    for (const auto& entry : exposedDB::GetData()) {
+        if (findType(entry.first.c_str()) == nullptr) {
+            Prime::log("Engine", "StartupCheck",
+                "Class '%s' has a factory but no reflected fields - "
+                "registerType did not run for it", entry.first.c_str());
+        }
+    }
+
+    for (const TypeInfo& info : typeRegistry()) {
+        if (exposedDB::GetData().count(info.name) == 0) {
+            Prime::log("Engine", "StartupCheck",
+                "Type '%s' has reflected fields but no factory - "
+                "Autoject did not register it", info.name);
+        }
+    }
+
+    Prime::log("Engine", "StartupCheck",
+        "%zu classes, %zu reflected types",
+        exposedDB::GetData().size(), typeRegistry().size());
+}
+
+int Engine::EngineInit() {
+    if (!init_sdl_gpu()) {
+        Prime::log("Engine", "Init", "SDL/GPU Init Failed");
+        return 1;
+    }
+
+    // Run AFTER the platform is up: registration happens during static
+    // initialisation, which is already complete by the time main() runs, so
+    // both tables are populated and can be compared.
+    checkRegistriesAgree();
+
+    return 0;
+}
+
+void Engine::EngineShutdown() {
+    // Symmetric with EngineInit. Deliberately does NOT touch the object tree -
+    // that is RegistryShutdown()'s job, and it must run first: a TLWindow's
+    // destructor calls destroy_window(), which needs a live GPU device.
+    cleanup_sdl();
+}

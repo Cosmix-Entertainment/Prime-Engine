@@ -2,8 +2,8 @@
 
 #include <cstdio>
 
-// GetTime() lives in Core/Exposed.cpp and is declared in Core/Exposed.hpp.
-#include "../Core/Exposed.hpp"
+// Prime::log() lives in Core/Log/Engine.hpp.
+#include "../Core/Log/Engine.hpp"
 
 ShaderProgram::ShaderProgram() {
     // Empty by design. create() needs a live GPU device, and a Mesh may be
@@ -42,8 +42,7 @@ bool ShaderProgram::buildStages(const unsigned char* vsCode, size_t vsSize,
 
     vs = SDL_CreateGPUShader(device, &vsInfo);
     if (vs == nullptr) {
-        printf("[%s] [Shader] [%s VERTEX STAGE FAILED: %s]\n",
-               GetTime().c_str(), debugName, SDL_GetError());
+        Prime::log("Shader", debugName, "VERTEX STAGE FAILED: %s", SDL_GetError());
         return false;
     }
 
@@ -59,8 +58,7 @@ bool ShaderProgram::buildStages(const unsigned char* vsCode, size_t vsSize,
 
     fs = SDL_CreateGPUShader(device, &fsInfo);
     if (fs == nullptr) {
-        printf("[%s] [Shader] [%s FRAGMENT STAGE FAILED: %s]\n",
-               GetTime().c_str(), debugName, SDL_GetError());
+        Prime::log("Shader", debugName, "FRAGMENT STAGE FAILED: %s", SDL_GetError());
         return false;
     }
 
@@ -70,12 +68,13 @@ bool ShaderProgram::buildStages(const unsigned char* vsCode, size_t vsSize,
 bool ShaderProgram::create(SDL_GPUDevice* dev,
                            const unsigned char* vsCode, size_t vsSize,
                            const unsigned char* fsCode, size_t fsSize,
-                           int floats, int attrs,
+                           Uint32 stride,
+                           const SDL_GPUVertexAttribute* attributes, Uint32 attrs,
                            SDL_GPUTextureFormat colorFormat,
                            SDL_GPUTextureFormat depthFormat,
                            const char* debugName) {
     device = dev;
-    floatsPerVertex = floats;
+    vertexStride = stride;
     attributeCount = attrs;
 
     if (!buildStages(vsCode, vsSize, fsCode, fsSize, debugName)) {
@@ -85,14 +84,17 @@ bool ShaderProgram::create(SDL_GPUDevice* dev,
     // STEP 3: the pipeline. Fixed-function state lives here, not at draw time.
     SDL_GPUVertexBufferDescription bufferDesc = {};
     bufferDesc.slot = 0;
-    bufferDesc.pitch = (Uint32)(floatsPerVertex * sizeof(float));
+    // The stride is sizeof(Prime::Vertex) - how many bytes one vertex occupies.
+    bufferDesc.pitch = vertexStride;
     bufferDesc.input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX;
 
-    SDL_GPUVertexAttribute attribute = {};
-    attribute.location = 0;             // matches OpDecorate Location 0
-    attribute.buffer_slot = 0;
-    attribute.format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3;
-    attribute.offset = 0;
+    // The attribute list comes from the caller, because the vertex format is a
+    // property of the DATA, not of this class. A position-only mesh, a
+    // position+normal+uv mesh and a skinned mesh all want different attribute
+    // sets - so hardcoding one float3 here was only ever right for the triangle.
+    //
+    // Each attribute's `location` must match the shader's input order:
+    // location 0 -> POSITION, 1 -> NORMAL, 2 -> TEXCOORD0.
 
     SDL_GPUGraphicsPipelineCreateInfo info = {};
     info.vertex_shader = vs;
@@ -100,8 +102,8 @@ bool ShaderProgram::create(SDL_GPUDevice* dev,
 
     info.vertex_input_state.vertex_buffer_descriptions = &bufferDesc;
     info.vertex_input_state.num_vertex_buffers = 1;
-    info.vertex_input_state.vertex_attributes = &attribute;
-    info.vertex_input_state.num_vertex_attributes = (Uint32)attributeCount;
+    info.vertex_input_state.vertex_attributes = attributes;
+    info.vertex_input_state.num_vertex_attributes = attributeCount;
 
     info.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
 
@@ -130,8 +132,7 @@ bool ShaderProgram::create(SDL_GPUDevice* dev,
 
     pipeline = SDL_CreateGPUGraphicsPipeline(device, &info);
     if (pipeline == nullptr) {
-        printf("[%s] [Shader] [%s PIPELINE FAILED: %s]\n",
-               GetTime().c_str(), debugName, SDL_GetError());
+        Prime::log("Shader", debugName, "PIPELINE FAILED: %s", SDL_GetError());
         return false;
     }
 
@@ -142,7 +143,7 @@ bool ShaderProgram::create(SDL_GPUDevice* dev,
     vs = nullptr;
     fs = nullptr;
 
-    printf("[%s] [Shader] [%s Built Successfully]\n", GetTime().c_str(), debugName);
+    Prime::log("Shader", debugName, "Built Successfully");
     return true;
 }
 

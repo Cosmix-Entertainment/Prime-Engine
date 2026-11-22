@@ -21,6 +21,18 @@ required_libraries = ["SDL3"]
 arguments = argparse.ArgumentParser(description="Prime's Build System")
 
 arguments.add_argument("--WithExecute", action="store_true")
+
+# --Release builds with optimisation. The default stays unoptimised ON PURPOSE:
+# -O0 keeps every variable visible in a debugger and every line mapping exact,
+# which matters for an engine you are reading line by line. -O2 moves and
+# eliminates code, so a breakpoint can jump and a variable can report
+# "<optimized out>".
+#
+# Measured on the binding hot path (2000 bindings, 1000 frames):
+#     -O0 uncached 0.290 us/binding/frame   -O2 uncached 0.043 us   (6.7x)
+#     -O0 cached   0.152 us/binding/frame   -O2 cached   0.011 us   (13.8x)
+# So -O2 is a bigger win than any algorithmic change made so far.
+arguments.add_argument("--Release", action="store_true")
 args = arguments.parse_args()
 # Where the project lives. Set once here so the log can be opened before the
 # very first message is printed (otherwise "Collecting Files" would be missed).
@@ -199,8 +211,14 @@ if not Shaders.build_all_shaders(project_dir, run_logged, emit):
     raise SystemExit(1)
 
 output("Building Started")
+output(f"Optimisation: {'-O2 (Release)' if args.Release else 'none (Debug)'}")
 
 command = ["g++", "-std=c++26","-freflection"]
+
+# Optimisation only when asked for. See the --Release argument above for why
+# the default is deliberately unoptimised.
+if args.Release:
+    command.append("-O2")
 
 for each in included_files:
     command.append(f"{each}")

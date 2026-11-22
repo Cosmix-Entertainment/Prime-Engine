@@ -1,5 +1,7 @@
 #include "platform.h"
 
+#include "../../Core/Log/Engine.hpp"
+
 #include <cstdio>
 
 SDLApp app;
@@ -8,7 +10,7 @@ SDL_GPUTextureFormat gDepthFormat = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
 
 bool init_sdl_gpu() {
     if (!SDL_Init(SDL_INIT_VIDEO)) {
-        printf("[Platform] [SDL_Init Failed: %s]\n", SDL_GetError());
+        Prime::log("Platform", nullptr, "SDL_Init Failed: %s", SDL_GetError());
         return false;
     }
 
@@ -16,11 +18,11 @@ bool init_sdl_gpu() {
     // cannot supply would make SDL pick a driver we cannot feed.
     app.gpu = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_SPIRV, true, nullptr);
     if (app.gpu == nullptr) {
-        printf("[Platform] [SDL_CreateGPUDevice Failed: %s]\n", SDL_GetError());
+        Prime::log("Platform", nullptr, "SDL_CreateGPUDevice Failed: %s", SDL_GetError());
         return false;
     }
 
-    printf("[Platform] [GPU Driver: %s]\n", SDL_GetGPUDeviceDriver(app.gpu));
+    Prime::log("Platform", nullptr, "GPU Driver: %s", SDL_GetGPUDeviceDriver(app.gpu));
     return true;
 }
 
@@ -32,7 +34,7 @@ Window* create_window(const char* title, int width, int height, float r, float g
     // resizable via libdecor, so this keeps parity.
     win->sdlWindow = SDL_CreateWindow(title, width, height, SDL_WINDOW_RESIZABLE);
     if (win->sdlWindow == nullptr) {
-        printf("[Platform] [SDL_CreateWindow Failed: %s]\n", SDL_GetError());
+        Prime::log("Platform", nullptr, "SDL_CreateWindow Failed: %s", SDL_GetError());
         delete win;
         return nullptr;
     }
@@ -40,7 +42,7 @@ Window* create_window(const char* title, int width, int height, float r, float g
     // A window must be claimed for the device before it can be drawn into.
     // This is SDL's equivalent of "create an EGL surface for this window".
     if (!SDL_ClaimWindowForGPUDevice(app.gpu, win->sdlWindow)) {
-        printf("[Platform] [Claim Window Failed: %s]\n", SDL_GetError());
+        Prime::log("Platform", nullptr, "Claim Window Failed: %s", SDL_GetError());
         SDL_DestroyWindow(win->sdlWindow);
         delete win;
         return nullptr;
@@ -68,10 +70,10 @@ Window* create_window(const char* title, int width, int height, float r, float g
     depthInfo.num_levels = 1;
     win->depthTexture = SDL_CreateGPUTexture(app.gpu, &depthInfo);
     if (win->depthTexture == nullptr) {
-        printf("[Platform] [Depth Texture Failed: %s]\n", SDL_GetError());
+        Prime::log("Platform", nullptr, "Depth Texture Failed: %s", SDL_GetError());
     }
 
-    printf("[Platform] [Window %dx%d Created]\n", width, height);
+    Prime::log("Platform", nullptr, "Window %dx%d Created", width, height);
     return win;
 }
 
@@ -113,7 +115,7 @@ void begin_window_frame(Window* window) {
 
     window->cmd = SDL_AcquireGPUCommandBuffer(app.gpu);
     if (window->cmd == nullptr) {
-        printf("[Platform] [Acquire Command Buffer Failed: %s]\n", SDL_GetError());
+        Prime::log("Platform", nullptr, "Acquire Command Buffer Failed: %s", SDL_GetError());
         return;
     }
 
@@ -121,7 +123,7 @@ void begin_window_frame(Window* window) {
     // an error - it just means this frame has nothing to draw into.
     if (!SDL_AcquireGPUSwapchainTexture(window->cmd, window->sdlWindow,
                                         &window->swapchain, nullptr, nullptr)) {
-        printf("[Platform] [Acquire Swapchain Failed: %s]\n", SDL_GetError());
+        Prime::log("Platform", nullptr, "Acquire Swapchain Failed: %s", SDL_GetError());
         window->swapchain = nullptr;
         return;
     }

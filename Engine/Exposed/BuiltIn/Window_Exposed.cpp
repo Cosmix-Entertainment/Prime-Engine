@@ -246,3 +246,94 @@ int TLWindow::debugCountDrawnPixels() {
     if (depth != nullptr) SDL_ReleaseGPUTexture(app.gpu, depth);
     return lit;
 }
+
+int TLWindow::debugCountDistinctBrightness() {
+    if (newWin == nullptr || app.gpu == nullptr) return -1;
+
+    const int W = newWin->width, H = newWin->height;
+
+    // Same offscreen setup as debugCountDrawnPixels - a swapchain texture
+    // cannot be downloaded, so proof needs a texture we own.
+    SDL_GPUTextureCreateInfo colorInfo = {};
+    colorInfo.type = SDL_GPU_TEXTURETYPE_2D;
+    colorInfo.format = gColorFormat;
+    colorInfo.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
+    colorInfo.width = W; colorInfo.height = H;
+    colorInfo.layer_count_or_depth = 1; colorInfo.num_levels = 1;
+    SDL_GPUTexture* offscreen = SDL_CreateGPUTexture(app.gpu, &colorInfo);
+    if (offscreen == nullptr) return -1;
+
+    SDL_GPUTextureCreateInfo depthInfo = {};
+    depthInfo.type = SDL_GPU_TEXTURETYPE_2D;
+    depthInfo.format = gDepthFormat;
+    depthInfo.usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET;
+    depthInfo.width = W; depthInfo.height = H;
+    depthInfo.layer_count_or_depth = 1; depthInfo.num_levels = 1;
+    SDL_GPUTexture* depth = SDL_CreateGPUTexture(app.gpu, &depthInfo);
+
+    SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(app.gpu);
+
+    SDL_GPUColorTargetInfo colorTarget = {};
+    colorTarget.texture = offscreen;
+    colorTarget.clear_color = {newWin->r, newWin->g, newWin->b, 1.0f};
+    colorTarget.load_op = SDL_GPU_LOADOP_CLEAR;
+    colorTarget.store_op = SDL_GPU_STOREOP_STORE;
+
+    SDL_GPUDepthStencilTargetInfo depthTarget = {};
+    depthTarget.texture = depth;
+    depthTarget.clear_depth = 1.0f;
+    depthTarget.load_op = SDL_GPU_LOADOP_CLEAR;
+    depthTarget.store_op = SDL_GPU_STOREOP_STORE;
+
+    SDL_GPURenderPass* pass = SDL_BeginGPURenderPass(cmd, &colorTarget, 1,
+                                                     depth != nullptr ? &depthTarget : nullptr);
+
+    FrameContext ctx;
+    ctx.commandBuffer = cmd;
+    ctx.renderPass = pass;
+    ctx = childFrameContext(&ctx);
+
+    for (size_t i = 0; i < childCount(); ++i) {
+        VisualInstance3D* visual = dynamic_cast<VisualInstance3D*>(getChildren()[i].get());
+        if (visual != nullptr) visual->drawTree(&ctx);
+    }
+    SDL_EndGPURenderPass(pass);
+
+    Uint32 bytes = (Uint32)(W * H * 4);
+    SDL_GPUTransferBufferCreateInfo tb = {};
+    tb.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
+    tb.size = bytes;
+    SDL_GPUTransferBuffer* readback = SDL_CreateGPUTransferBuffer(app.gpu, &tb);
+
+    SDL_GPUCopyPass* copy = SDL_BeginGPUCopyPass(cmd);
+    SDL_GPUTextureRegion region = {};
+    region.texture = offscreen;
+    region.w = (Uint32)W; region.h = (Uint32)H; region.d = 1;
+    SDL_GPUTextureTransferInfo dst = {};
+    dst.transfer_buffer = readback; dst.offset = 0;
+    SDL_DownloadFromGPUTexture(copy, &region, &dst);
+    SDL_EndGPUCopyPass(copy);
+
+    SDL_GPUFence* fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
+    SDL_WaitForGPUFences(app.gpu, true, &fence, 1);
+    SDL_ReleaseGPUFence(app.gpu, fence);
+
+    Uint8* pixels = (Uint8*)SDL_MapGPUTransferBuffer(app.gpu, readback, false);
+
+    // Histogram the green channel of every non-background pixel. Green is the
+    // channel least affected by the slightly blue tint in the shader colour.
+    bool seen[256] = {false};
+    int distinct = 0;
+    for (int i = 0; i < W * H; i++) {
+        Uint8 b = pixels[i*4+0], g = pixels[i*4+1], r = pixels[i*4+2];
+        // Skip the exact clear colour (BGRA of 0, 0.3, 0.4).
+        if (r == 0 && g == 76 && b == 102) continue;
+        if (!seen[g]) { seen[g] = true; ++distinct; }
+    }
+
+    SDL_UnmapGPUTransferBuffer(app.gpu, readback);
+    SDL_ReleaseGPUTransferBuffer(app.gpu, readback);
+    SDL_ReleaseGPUTexture(app.gpu, offscreen);
+    if (depth != nullptr) SDL_ReleaseGPUTexture(app.gpu, depth);
+    return distinct;
+}

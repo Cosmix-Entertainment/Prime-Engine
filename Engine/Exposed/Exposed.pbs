@@ -1,10 +1,15 @@
 
 using "../Rendering/Rendering.pbs"
-include file "Proto/Proto.cpp"
-include file "Proto/Events.cpp"
+# Proto.{hpp,cpp} and Events.{hpp,cpp} all moved to Core/.
 include file "Rendering/VisualInstance3D.cpp"
-include file "BuiltIn/Transform/Transform.cpp"
+include file "BuiltIn/Transform3D/Transform3D.cpp"
 include file "BuiltIn/Window_Exposed.cpp"
 include file "BuiltIn/Viewport/Viewport.cpp"
 include file "BuiltIn/Mesh/Mesh.cpp"
 include file "BuiltIn/Camera/Camera.cpp"
+include file "BuiltIn/InputSensor/InputSensor.cpp"
+include file "BuiltIn/AudioSource3D/AudioSource3D.cpp"
+include file "BuiltIn/RTAudioSource3D/RTAudioSource3D.cpp"
+include file "BuiltIn/Player/Player.cpp"
+include file "BuiltIn/DataSource/DataSource.cpp"
+include file "BuiltIn/Script/script.cpp"
