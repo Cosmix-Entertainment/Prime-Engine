@@ -117,8 +117,8 @@ static void checkRegistriesAgree() {
 }
 
 int Engine::EngineInit() {
-    if (!init_sdl_gpu()) {
-        Prime::log("Engine", "Init", "SDL/GPU Init Failed");
+    if (!init_platform()) {
+        Prime::log("Engine", "Init", "Platform Init Failed");
         return 1;
     }
 
@@ -148,12 +148,14 @@ void Engine::EngineShutdown() {
     // into. RegistryShutdown() has already destroyed the tree (and therefore the
     // swapchain and every texture) by the time this runs, so this is the last GPU
     // object left.
-    if (primeGPUBackend() == GPUBackend::Dawn) {
-        Prime::GPU::Device* dev = Prime::GPU::createDevice();
-        if (dev != nullptr) {
-            Prime::GPU::destroyDevice(dev);
-        }
+    //
+    // This is unconditional now that Dawn is the only backend. It used to be
+    // guarded on the backend; leaving it unguarded is the point of Step 4 - there
+    // is nothing to branch on.
+    Prime::GPU::Device* dev = Prime::GPU::createDevice();
+    if (dev != nullptr) {
+        Prime::GPU::destroyDevice(dev);
     }
 
-    cleanup_sdl();
+    cleanup_platform();
 }

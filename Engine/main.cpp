@@ -70,7 +70,6 @@ int main() {
     // A LIGHT, AS A NODE. Not a global "the sun": a thing in the world with a
     // position that can be moved, animated and deleted like anything else.
     Handle lightHandle = RequestCreate("Light3D", "Main (DEBUG)");
-    app.running = true;
 
     TLWindow* window = findRootChild<TLWindow>();
     if (window == nullptr) {
@@ -176,10 +175,17 @@ int main() {
             Prime::resourceCache().size());
     }
 
-    // TEMP: allow A/B via env var for the overdraw measurement.
+    // PRIME_NO_PREPASS IS A NO-OP NOW, AND SAYS SO.
+    //
+    // Step 4 left the Dawn path with ONE colour+depth pass, so there is no
+    // prepass to switch off. The flag and the env var are kept because a prepass
+    // is a planned optimisation and this is where it will be enabled - but a
+    // switch that logs "PREPASS OFF" when nothing changed would be a lie, and
+    // lies in logs cost hours.
     if (const char* e = getenv("PRIME_NO_PREPASS")) {
-        window->window()->depthPrepassEnabled = false;
-        Prime::log("Main", nullptr, "PREPASS OFF (env)");
+        (void)e;
+        Prime::log("Main", nullptr,
+            "PRIME_NO_PREPASS set, but the Dawn path has no prepass to disable");
     }
 
     // Configure the light. Above and in front of the cubes, slightly off-centre

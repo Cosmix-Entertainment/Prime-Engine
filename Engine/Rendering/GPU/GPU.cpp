@@ -1,69 +1,38 @@
 #include "Rendering/GPU/GPU.hpp"
 
 // ===========================================================================
-// Engine/Rendering/GPU/GPU.cpp — the seam's dispatcher
+// Engine/Rendering/GPU/GPU.cpp — the seam's front door
 // ===========================================================================
 //
 // WHAT THIS IS
 // ------------
 // The single place where a call like `Prime::GPU::createDevice()` becomes a call
-// to a specific backend. Both backends are LINKED into the binary; this file
-// picks one at runtime from PRIME_GPU_BACKEND.
+// to the implementation. It exists so the seam's public names live in
+// `Prime::GPU`, while the implementation lives in `Prime::GPU::Dawn`.
 //
-// WHY A DISPATCHER AND NOT ONE BACKEND AT A TIME
-// ----------------------------------------------
-// The alternative is to compile only one backend per build. That works, but it
-// means the two paths can never be compared in the same binary - and comparing
-// them is exactly how Step 2 proved the seam faithful. Keeping both linked costs
-// a few hundred KB and buys the ability to switch with an environment variable.
+// WHY THERE IS STILL A NAMESPACE LAYER
+// ------------------------------------
+// Step 4 removed SDL_GPU, so there is only one backend now and no runtime
+// switch. The indirection is kept anyway for two reasons:
 //
-// WHY EACH BACKEND HAS ITS OWN NAMESPACE
-// --------------------------------------
-// Both backends define functions with the SAME signatures (createDevice,
-// createBuffer, ...). If both defined them in Prime::GPU, the linker would
-// collide on duplicate symbols. Giving each its own namespace removes the
-// collision and leaves exactly ONE definition of each public name - here.
+//   1. `GPU_Dawn.cpp` includes <webgpu/webgpu_cpp.h>. Keeping its definitions in
+//      their own namespace means this header stays free of Dawn types, so the
+//      engine can include GPU.hpp without dragging WebGPU into every file.
 //
-// WHAT THE DISPATCHER COSTS
-// -------------------------
-// One branch per call. These are coarse-grained operations (one per draw, one
-// per buffer creation), so the cost is unmeasurable against the GPU work itself.
-// A function pointer table would save nothing worth having and would make this
-// file harder to read.
-
-#include "Platform/SDL/platform.h"   // for primeGPUBackend()
+//   2. Adding a second backend later (a compute-only one, a null backend for
+//      tests) is then an additive change: a new namespace plus a few forwarders
+//      here, not a rewrite of every call site.
+//
+// WHAT IT COSTS
+// -------------
+// One call, no branch. The compiler inlines these trivially at -O2, and at -O0
+// they are a handful of instructions against GPU work measured in milliseconds.
 
 namespace Prime::GPU {
 
-    // -----------------------------------------------------------------------
-    // The backends, declared explicitly
-    // -----------------------------------------------------------------------
-    //
-    // Declared here rather than pulled in by including both backend .cpp files
-    // (impossible) or a shared private header (unnecessary). Two small blocks of
-    // declarations make the dispatch below readable and keep the seam's public
-    // header free of backend knowledge.
-
-    namespace SDL {
-        Device*      createDevice();
-        void         destroyDevice(Device*);
-        Buffer*      createBuffer(Device*, BufferUsage, const void*, uint32_t);
-        void         destroyBuffer(Device*, Buffer*);
-        Texture*     createTexture(Device*, uint32_t, uint32_t, TextureFormat, bool, bool);
-        void         destroyTexture(Device*, Texture*);
-        ShaderModule* createShaderModule(Device*, const unsigned char*, size_t,
-                                         ShaderStage, const char*);
-        void         destroyShaderModule(Device*, ShaderModule*);
-        Pipeline*    createPipeline(Device*, const PipelineDesc&);
-        void         destroyPipeline(Device*, Pipeline*);
-        Pass*        wrapPass(Device*, void*, void*);
-        void         releasePass(Pass*);
-        Pass*        beginPass(Device*, Texture*, Texture*);
-        Swapchain*   createSwapchain(Device*, NativeWindowKind, void*, void*);
-        void         destroySwapchain(Swapchain*);
-        bool         readTexture(Device*, Texture*, void*, uint32_t);
-    }
-
+    // The implementation, declared explicitly. Including GPU_Dawn.cpp is
+    // impossible, and a shared private header would be more machinery than two
+    // short blocks of declarations.
     namespace Dawn {
         Device*      createDevice();
         void         destroyDevice(Device*);
@@ -84,107 +53,77 @@ namespace Prime::GPU {
         bool         readTexture(Device*, Texture*, void*, uint32_t);
     }
 
-    // Read once, on first use. Calling primeGPUBackend() per dispatch would be
-    // correct but pointless work on a path that runs thousands of times a frame.
-    static bool useDawn() {
-        static const bool dawn = (primeGPUBackend() == GPUBackend::Dawn);
-        return dawn;
-    }
-
     // -----------------------------------------------------------------------
-    // Dispatch
+    // Forwarding
     // -----------------------------------------------------------------------
 
     Device* createDevice() {
-        return useDawn() ? Dawn::createDevice() : SDL::createDevice();
+        return Dawn::createDevice();
     }
 
     void destroyDevice(Device* device) {
-        if (useDawn()) Dawn::destroyDevice(device);
-        else           SDL::destroyDevice(device);
+        Dawn::destroyDevice(device);
     }
 
     Buffer* createBuffer(Device* device, BufferUsage usage,
                          const void* data, uint32_t size) {
-        return useDawn() ? Dawn::createBuffer(device, usage, data, size)
-                         : SDL::createBuffer(device, usage, data, size);
+        return Dawn::createBuffer(device, usage, data, size);
     }
 
     void destroyBuffer(Device* device, Buffer* buffer) {
-        if (useDawn()) Dawn::destroyBuffer(device, buffer);
-        else           SDL::destroyBuffer(device, buffer);
+        Dawn::destroyBuffer(device, buffer);
     }
 
     Texture* createTexture(Device* device, uint32_t width, uint32_t height,
                            TextureFormat format, bool renderTarget, bool readable) {
-        return useDawn()
-                   ? Dawn::createTexture(device, width, height, format, renderTarget, readable)
-                   : SDL::createTexture(device, width, height, format, renderTarget, readable);
+        return Dawn::createTexture(device, width, height, format, renderTarget, readable);
     }
 
     void destroyTexture(Device* device, Texture* texture) {
-        if (useDawn()) Dawn::destroyTexture(device, texture);
-        else           SDL::destroyTexture(device, texture);
+        Dawn::destroyTexture(device, texture);
     }
 
     ShaderModule* createShaderModule(Device* device,
                                      const unsigned char* spirv, size_t size,
                                      ShaderStage stage, const char* debugName) {
-        return useDawn()
-                   ? Dawn::createShaderModule(device, spirv, size, stage, debugName)
-                   : SDL::createShaderModule(device, spirv, size, stage, debugName);
+        return Dawn::createShaderModule(device, spirv, size, stage, debugName);
     }
 
     void destroyShaderModule(Device* device, ShaderModule* module) {
-        if (useDawn()) Dawn::destroyShaderModule(device, module);
-        else           SDL::destroyShaderModule(device, module);
+        Dawn::destroyShaderModule(device, module);
     }
 
     Pipeline* createPipeline(Device* device, const PipelineDesc& desc) {
-        return useDawn() ? Dawn::createPipeline(device, desc)
-                         : SDL::createPipeline(device, desc);
+        return Dawn::createPipeline(device, desc);
     }
 
     void destroyPipeline(Device* device, Pipeline* pipeline) {
-        if (useDawn()) Dawn::destroyPipeline(device, pipeline);
-        else           SDL::destroyPipeline(device, pipeline);
+        Dawn::destroyPipeline(device, pipeline);
     }
 
     Pass* wrapPass(Device* device, void* backendPass, void* backendCommandBuffer) {
-        return useDawn()
-                   ? Dawn::wrapPass(device, backendPass, backendCommandBuffer)
-                   : SDL::wrapPass(device, backendPass, backendCommandBuffer);
+        return Dawn::wrapPass(device, backendPass, backendCommandBuffer);
     }
 
     void releasePass(Pass* pass) {
-        // A Pass knows which backend made it only by its vtable, so the dispatch
-        // here has to follow the same global choice. That is safe because the
-        // backend cannot change mid-run - primeGPUBackend() reads the
-        // environment once and caches it.
-        if (useDawn()) Dawn::releasePass(pass);
-        else           SDL::releasePass(pass);
+        Dawn::releasePass(pass);
     }
 
     Pass* beginPass(Device* device, Texture* colorTarget, Texture* depthTarget) {
-        return useDawn() ? Dawn::beginPass(device, colorTarget, depthTarget)
-                         : SDL::beginPass(device, colorTarget, depthTarget);
+        return Dawn::beginPass(device, colorTarget, depthTarget);
     }
 
     Swapchain* createSwapchain(Device* device, NativeWindowKind kind,
                                void* nativeDisplay, void* nativeSurface) {
-        return useDawn()
-                   ? Dawn::createSwapchain(device, kind, nativeDisplay, nativeSurface)
-                   : SDL::createSwapchain(device, kind, nativeDisplay, nativeSurface);
+        return Dawn::createSwapchain(device, kind, nativeDisplay, nativeSurface);
     }
 
     void destroySwapchain(Swapchain* swapchain) {
-        if (useDawn()) Dawn::destroySwapchain(swapchain);
-        else           SDL::destroySwapchain(swapchain);
+        Dawn::destroySwapchain(swapchain);
     }
 
     bool readTexture(Device* device, Texture* texture, void* out, uint32_t outSize) {
-        return useDawn() ? Dawn::readTexture(device, texture, out, outSize)
-                         : SDL::readTexture(device, texture, out, outSize);
+        return Dawn::readTexture(device, texture, out, outSize);
     }
 
 } // namespace Prime::GPU

@@ -159,16 +159,25 @@ void Mesh::update() {
 }
 
 void Mesh::draw(FrameContext* ctx) {
-    // WHICH PASS AM I IN?
+    // WHICH PIPELINE DO I BIND?
     //
-    // The window walks its children TWICE when a prepass is on. The first walk
-    // records into the depth-only pass; the second into the colour pass. This
-    // mesh cannot tell which by looking at the FrameContext (both are valid
-    // passes), so it uses depthAlreadyWritten - which the window's flag set, and
-    // which the prepass hand-over flips between the two walks.
+    // A mesh owns TWO pipelines: a depth-only one (no colour target) and a
+    // colour one (writes depth as it shades). Which to bind depends on whether
+    // this frame has already filled depth:
     //
-    //   prepass pass  -> depthAlreadyWritten == false -> use the depth pipeline
-    //   colour pass   -> depthAlreadyWritten == true  -> use the colour pipeline
+    //   prepass pass  -> depthAlreadyWritten == false -> depth pipeline
+    //   colour pass   -> depthAlreadyWritten == true  -> colour pipeline
+    //
+    // WHERE THAT FLAG COMES FROM: the window pushes it down before each walk
+    // (setDepthAlreadyWrittenIn). It travels in the node, not the FrameContext,
+    // because it is a fact about the FRAME's structure, and only the window
+    // knows that structure.
+    //
+    // TODAY THE DAWN PATH ALWAYS SETS IT TRUE: there is one colour+depth pass,
+    // so the depth pipeline is built but never bound. It is kept because a
+    // prepass is a planned optimisation - adding it back means setting the flag
+    // false for the first walk and calling end_depth_prepass-equivalent logic,
+    // not rewriting this function.
     bool inPrepass = !depthAlreadyWritten;
 
     // Four separate reasons this mesh might draw nothing, each checked rather

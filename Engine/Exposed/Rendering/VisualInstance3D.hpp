@@ -72,11 +72,15 @@ class Transform3D;
 
 struct Mat4;
 
-// Forward declarations rather than including SDL: this header is included by
-// every node in the tree, and dragging SDL into all of them would be noise.
-// A pointer only needs the name to exist.
-struct SDL_GPUCommandBuffer;
-struct SDL_GPURenderPass;
+// NO SDL TYPES HERE ANY MORE.
+//
+// This header used to forward-declare SDL_GPUCommandBuffer and SDL_GPURenderPass
+// for FrameContext's raw handles. Step 4 removed SDL_GPU, so both declarations
+// went with them - a forward declaration for a type nobody uses is just a name
+// that implies a dependency which no longer exists.
+//
+// This header is included by every node in the tree, which is exactly why it
+// should name nothing backend-specific.
 
 // Everything a node needs to record a frame. Passed by pointer so nullptr can
 // mean "no camera / not recording" without inventing a fake matrix.
@@ -98,24 +102,19 @@ struct FrameContext {
     // costs one extraction per frame per window.
     const Frustum* frustum = nullptr;
 
-    // The frame being recorded. A window acquires the command buffer and opens
-    // the render pass in beginFrame(); every descendant records its draws into
-    // that same pass, then the window submits in endFrame().
+    // ---- THE PASS ----
     //
-    // Both are null outside a window's frame, which is why a mesh checks them.
-    SDL_GPUCommandBuffer* commandBuffer = nullptr;
-    SDL_GPURenderPass* renderPass = nullptr;
-
-    // ---- THE SEAM'S PASS ----
+    // The backend-neutral drawing context, and the ONLY one. Everything a draw
+    // needs - pipeline, buffers, uniforms, the draw call itself - goes through
+    // this, so a node never learns which backend is recording.
     //
-    // The backend-neutral drawing context. Everything a draw needs - pipeline,
-    // buffers, uniforms, the draw call itself - goes through this, so a node
-    // never learns which backend is recording.
+    // STEP 4 REMOVED THE RAW SDL HANDLES that used to sit beside it
+    // (`SDL_GPUCommandBuffer* commandBuffer` and `SDL_GPURenderPass* renderPass`).
+    // They existed because the SDL_GPU backend needed them; with SDL_GPU gone
+    // there is nothing to name, and this header no longer mentions SDL at all.
     //
-    // It travels alongside commandBuffer/renderPass rather than replacing them
-    // for now: the window still uses the raw SDL handles for the debug readback
-    // passes and the prepass hand-over. Once those are converted too, the raw
-    // handles can go, and this becomes the only drawing context.
+    // Null outside a window's frame, which is why a draw checks it: no pass
+    // means nowhere to record, so drawing would be a lie.
     //
     // Forward-declared (it is a pointer) so this header needs no GPU include.
     Prime::GPU::Pass* gpuPass = nullptr;

@@ -1,8 +1,7 @@
 
 include file "ShaderProgram.cpp"
 
-// The GPU seam. SDL is the first backend; Dawn is added beside it later, which
-// is why the seam is a directory and not a single file.
+// The GPU seam. Dawn is the only backend now - SDL_GPU was removed in Step 4,
+// so the engine talks to WebGPU and SDL keeps only windowing and input.
 include file "GPU/GPU.cpp"
-include file "GPU/SDL/GPU_SDL.cpp"
 include file "GPU/Dawn/GPU_Dawn.cpp"

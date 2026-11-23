@@ -82,98 +82,21 @@ bool TLWindow::debugScreenBoundsOf(Exposed* node,
                                    float& minX, float& maxX,
                                    float& minY, float& maxY) {
     minX = 2.0f; maxX = -2.0f; minY = 2.0f; maxY = -2.0f;
-    if (newWin == nullptr || app.gpu == nullptr || node == nullptr) return false;
+    if (node == nullptr) return false;
+
+    std::vector<uint8_t> pixels;
+    if (!renderOffscreenDawn(node, false, pixels)) return false;
 
     const int W = newWin->width, H = newWin->height;
 
-    SDL_GPUTextureCreateInfo colorInfo = {};
-    colorInfo.type = SDL_GPU_TEXTURETYPE_2D;
-    colorInfo.format = gColorFormat;
-    colorInfo.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
-    colorInfo.width = W; colorInfo.height = H;
-    colorInfo.layer_count_or_depth = 1; colorInfo.num_levels = 1;
-    SDL_GPUTexture* offscreen = SDL_CreateGPUTexture(app.gpu, &colorInfo);
-    if (offscreen == nullptr) return false;
-
-    SDL_GPUTextureCreateInfo depthInfo = {};
-    depthInfo.type = SDL_GPU_TEXTURETYPE_2D;
-    depthInfo.format = gDepthFormat;
-    depthInfo.usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET;
-    depthInfo.width = W; depthInfo.height = H;
-    depthInfo.layer_count_or_depth = 1; depthInfo.num_levels = 1;
-    SDL_GPUTexture* depth = SDL_CreateGPUTexture(app.gpu, &depthInfo);
-
-    SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(app.gpu);
-
-    SDL_GPUColorTargetInfo colorTarget = {};
-    colorTarget.texture = offscreen;
-    colorTarget.clear_color = {newWin->r, newWin->g, newWin->b, 1.0f};
-    colorTarget.load_op = SDL_GPU_LOADOP_CLEAR;
-    colorTarget.store_op = SDL_GPU_STOREOP_STORE;
-
-    SDL_GPUDepthStencilTargetInfo depthTarget = {};
-    depthTarget.texture = depth;
-    depthTarget.clear_depth = 1.0f;
-    depthTarget.load_op = SDL_GPU_LOADOP_CLEAR;
-    depthTarget.store_op = SDL_GPU_STOREOP_STORE;
-
-    SDL_GPURenderPass* pass = SDL_BeginGPURenderPass(cmd, &colorTarget, 1,
-                                                     depth != nullptr ? &depthTarget : nullptr);
-
-    FrameContext ctx;
-    ctx.commandBuffer = cmd;
-    ctx.renderPass = pass;
-
-    // Wrap this pass for the seam. Without it ctx.gpuPass stays null,
-    // every Mesh::draw() returns early, and the readback reports 0.
-    ctx.gpuPass = Prime::GPU::wrapPass(Prime::GPU::createDevice(),
-                                       (void*)pass, (void*)cmd);
-    ctx = childFrameContext(&ctx);
-
-    setDepthAlreadyWrittenIn(node, true);
-    const Light3D* light = findLightInSubtree(this);
-    applyLightToSubtree(node, light);
-
-    if (VisualInstance3D* visual = dynamic_cast<VisualInstance3D*>(node)) {
-        visual->drawTree(&ctx);
-    }
-    SDL_EndGPURenderPass(pass);
-
-    // Free the wrapper. NOT the pass itself - SDL_EndGPURenderPass above already
-    // closed that.
-    if (ctx.gpuPass != nullptr) {
-        Prime::GPU::releasePass(ctx.gpuPass);
-        ctx.gpuPass = nullptr;
-    }
-
-    Uint32 bytes = (Uint32)(W * H * 4);
-    SDL_GPUTransferBufferCreateInfo tb = {};
-    tb.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
-    tb.size = bytes;
-    SDL_GPUTransferBuffer* readback = SDL_CreateGPUTransferBuffer(app.gpu, &tb);
-
-    SDL_GPUCopyPass* copy = SDL_BeginGPUCopyPass(cmd);
-    SDL_GPUTextureRegion region = {};
-    region.texture = offscreen;
-    region.w = (Uint32)W; region.h = (Uint32)H; region.d = 1;
-    SDL_GPUTextureTransferInfo dst = {};
-    dst.transfer_buffer = readback; dst.offset = 0;
-    SDL_DownloadFromGPUTexture(copy, &region, &dst);
-    SDL_EndGPUCopyPass(copy);
-
-    SDL_GPUFence* fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
-    SDL_WaitForGPUFences(app.gpu, true, &fence, 1);
-    SDL_ReleaseGPUFence(app.gpu, fence);
-
-    Uint8* pixels = (Uint8*)SDL_MapGPUTransferBuffer(app.gpu, readback, false);
-
+    // The pass clears to black, so black IS the background.
     bool any = false;
-    for (int y = 0; y < H; y++) {
-        for (int x = 0; x < W; x++) {
-            int i = y * W + x;
-            Uint8 b = pixels[i*4+0], g = pixels[i*4+1], r = pixels[i*4+2];
-            // Skip the clear colour (the teal background).
-            if (r == 0 && g == 76 && b == 102) continue;
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            size_t i = ((size_t)y * W + x) * 4;
+            uint8_t r = pixels[i + 0], g = pixels[i + 1], b = pixels[i + 2];
+            if (r == 0 && g == 0 && b == 0) continue;
+
             // Normalise to -1..1, flipping y because screen y grows downward
             // while clip space y grows upward.
             float nx = (float)x / (float)(W - 1) * 2.0f - 1.0f;
@@ -185,158 +108,30 @@ bool TLWindow::debugScreenBoundsOf(Exposed* node,
             any = true;
         }
     }
-
-    SDL_UnmapGPUTransferBuffer(app.gpu, readback);
-    SDL_ReleaseGPUTransferBuffer(app.gpu, readback);
-    SDL_ReleaseGPUTexture(app.gpu, offscreen);
-    if (depth != nullptr) SDL_ReleaseGPUTexture(app.gpu, depth);
     return any;
 }
 
 float TLWindow::debugMeanBrightnessOf(Exposed* node) {
-    if (newWin == nullptr || node == nullptr) return -1.0f;
+    if (node == nullptr) return -1.0f;
 
-    // ---- DAWN PATH ----
-    //
-    // Same measurement, different backend. The SDL body below needs an
-    // SDL_GPUDevice, which does not exist under Dawn, so without this branch the
-    // probe would return -1 forever and the only evidence available would be log
-    // lines.
-    //
-    // THE COUNTING RULE IS THE SAME ON BOTH PATHS, deliberately: mean of the
-    // GREEN channel over covered pixels only, background skipped, -1 when
-    // nothing was covered. If the two counted differently their numbers would
-    // not be comparable, which would defeat the point of running both.
-    //
-    // The render-and-readback itself lives in renderOffscreenDawn(), shared by
-    // every probe. Only the counting differs, and it differs by one line.
-    if (primeGPUBackend() == GPUBackend::Dawn) {
-        std::vector<uint8_t> pixels;
-        if (!renderOffscreenDawn(node, false, pixels)) return -1.0f;
-
-        const int W = newWin->width, H = newWin->height;
-
-        // Dawn's pass clears to (0,0,0), so black IS the background here -
-        // unlike the SDL path, whose clear colour is the window's own.
-        double sum = 0.0;
-        int covered = 0;
-        for (int i = 0; i < W * H; ++i) {
-            uint8_t r = pixels[(size_t)i * 4 + 0];
-            uint8_t g = pixels[(size_t)i * 4 + 1];
-            uint8_t b = pixels[(size_t)i * 4 + 2];
-            if (r == 0 && g == 0 && b == 0) continue;
-            sum += g;
-            ++covered;
-        }
-
-        return covered == 0 ? -1.0f : (float)(sum / covered);
-    }
-
-    if (app.gpu == nullptr) return -1.0f;
+    std::vector<uint8_t> pixels;
+    if (!renderOffscreenDawn(node, false, pixels)) return -1.0f;
 
     const int W = newWin->width, H = newWin->height;
 
-    SDL_GPUTextureCreateInfo colorInfo = {};
-    colorInfo.type = SDL_GPU_TEXTURETYPE_2D;
-    colorInfo.format = gColorFormat;
-    colorInfo.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
-    colorInfo.width = W; colorInfo.height = H;
-    colorInfo.layer_count_or_depth = 1; colorInfo.num_levels = 1;
-    SDL_GPUTexture* offscreen = SDL_CreateGPUTexture(app.gpu, &colorInfo);
-    if (offscreen == nullptr) return -1.0f;
-
-    SDL_GPUTextureCreateInfo depthInfo = {};
-    depthInfo.type = SDL_GPU_TEXTURETYPE_2D;
-    depthInfo.format = gDepthFormat;
-    depthInfo.usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET;
-    depthInfo.width = W; depthInfo.height = H;
-    depthInfo.layer_count_or_depth = 1; depthInfo.num_levels = 1;
-    SDL_GPUTexture* depth = SDL_CreateGPUTexture(app.gpu, &depthInfo);
-
-    SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(app.gpu);
-
-    SDL_GPUColorTargetInfo colorTarget = {};
-    colorTarget.texture = offscreen;
-    colorTarget.clear_color = {newWin->r, newWin->g, newWin->b, 1.0f};
-    colorTarget.load_op = SDL_GPU_LOADOP_CLEAR;
-    colorTarget.store_op = SDL_GPU_STOREOP_STORE;
-
-    SDL_GPUDepthStencilTargetInfo depthTarget = {};
-    depthTarget.texture = depth;
-    depthTarget.clear_depth = 1.0f;
-    depthTarget.load_op = SDL_GPU_LOADOP_CLEAR;
-    depthTarget.store_op = SDL_GPU_STOREOP_STORE;
-
-    SDL_GPURenderPass* pass = SDL_BeginGPURenderPass(cmd, &colorTarget, 1,
-                                                     depth != nullptr ? &depthTarget : nullptr);
-
-    FrameContext ctx;
-    ctx.commandBuffer = cmd;
-    ctx.renderPass = pass;
-
-    // Wrap this pass for the seam. Without it ctx.gpuPass stays null,
-    // every Mesh::draw() returns early, and the readback reports 0.
-    ctx.gpuPass = Prime::GPU::wrapPass(Prime::GPU::createDevice(),
-                                       (void*)pass, (void*)cmd);
-    ctx = childFrameContext(&ctx);
-
-    // One colour pass, no prepass: colour pipeline, depth write on.
-    setDepthAlreadyWrittenIn(node, true);
-
-    // The light must be resolved for this node, or it shades with no light and
-    // every pixel is the ambient floor - which would make the probe meaningless.
-    const Light3D* light = findLightInSubtree(this);
-    applyLightToSubtree(node, light);
-
-    if (VisualInstance3D* visual = dynamic_cast<VisualInstance3D*>(node)) {
-        visual->drawTree(&ctx);
-    }
-    SDL_EndGPURenderPass(pass);
-
-    // Free the wrapper. NOT the pass itself - SDL_EndGPURenderPass above already
-    // closed that.
-    if (ctx.gpuPass != nullptr) {
-        Prime::GPU::releasePass(ctx.gpuPass);
-        ctx.gpuPass = nullptr;
-    }
-
-    Uint32 bytes = (Uint32)(W * H * 4);
-    SDL_GPUTransferBufferCreateInfo tb = {};
-    tb.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
-    tb.size = bytes;
-    SDL_GPUTransferBuffer* readback = SDL_CreateGPUTransferBuffer(app.gpu, &tb);
-
-    SDL_GPUCopyPass* copy = SDL_BeginGPUCopyPass(cmd);
-    SDL_GPUTextureRegion region = {};
-    region.texture = offscreen;
-    region.w = (Uint32)W; region.h = (Uint32)H; region.d = 1;
-    SDL_GPUTextureTransferInfo dst = {};
-    dst.transfer_buffer = readback; dst.offset = 0;
-    SDL_DownloadFromGPUTexture(copy, &region, &dst);
-    SDL_EndGPUCopyPass(copy);
-
-    SDL_GPUFence* fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
-    SDL_WaitForGPUFences(app.gpu, true, &fence, 1);
-    SDL_ReleaseGPUFence(app.gpu, fence);
-
-    Uint8* pixels = (Uint8*)SDL_MapGPUTransferBuffer(app.gpu, readback, false);
-
-    // Mean of the GREEN channel over covered pixels only. Background is skipped
-    // so an empty render reports -1 rather than the clear colour's brightness.
+    // Mean of the GREEN channel over covered pixels only. The pass clears to
+    // black, so black IS the background. Green is the channel least affected by
+    // the slightly blue tint in the shader colour.
     double sum = 0.0;
     int covered = 0;
-    for (int i = 0; i < W * H; i++) {
-        Uint8 b = pixels[i*4+0], g = pixels[i*4+1], r = pixels[i*4+2];
-        if (r == 0 && g == 76 && b == 102) continue;
+    for (int i = 0; i < W * H; ++i) {
+        uint8_t r = pixels[(size_t)i * 4 + 0];
+        uint8_t g = pixels[(size_t)i * 4 + 1];
+        uint8_t b = pixels[(size_t)i * 4 + 2];
+        if (r == 0 && g == 0 && b == 0) continue;
         sum += g;
         ++covered;
     }
-
-    SDL_UnmapGPUTransferBuffer(app.gpu, readback);
-    SDL_ReleaseGPUTransferBuffer(app.gpu, readback);
-    SDL_ReleaseGPUTexture(app.gpu, offscreen);
-    if (depth != nullptr) SDL_ReleaseGPUTexture(app.gpu, depth);
-
     return covered == 0 ? -1.0f : (float)(sum / covered);
 }
 
@@ -403,144 +198,44 @@ void TLWindow::update() {
 void TLWindow::beginFrame(FrameContext* ctx) {
     if (newWin->should_close) return;
 
-    // Acquire a command buffer and open a render pass clearing colour+depth.
-    // Children record into that pass; endFrame() closes and submits it.
+    // The PLATFORM opens the pass: begin_window_frame() acquires the frame's
+    // image and begins a colour+depth pass that the seam owns.
     begin_window_frame(newWin);
 
-    // ---- DAWN PATH ----
+    // Hand the pass to the children. The context carries ONLY the seam pass -
+    // there is no raw command buffer or render pass any more, because Step 4
+    // removed SDL_GPU and those were its handles.
     //
-    // In the Dawn path the PLATFORM opened the pass (begin_window_frame calls
-    // the seam's beginPass). There is no raw SDL render pass to wrap, so the
-    // context simply points at the seam object the platform already owns.
-    //
-    // It must NOT be wrapped here: wrapPass would create a SECOND wrapper for
-    // the same pass, and releasing it later would free the wrong thing while
-    // the platform still holds the real one.
-    if (primeGPUBackend() == GPUBackend::Dawn) {
-        if (ctx != nullptr) {
-            ctx->commandBuffer = nullptr;      // Dawn owns the encoder
-            ctx->renderPass    = nullptr;      // no raw SDL pass exists
-            ctx->gpuPass       = newWin->gpuOwnedPass;
-        }
-        return;
-    }
-
-    // Hand the frame down to the children. Without these two handles a mesh
-    // has nothing to record into and draws nothing.
-    //
-    // WITH A PREPASS, newWin->renderPass is NULL here and newWin->depthPrepass
-    // holds the open pass. The children must record into the DEPTH pass first,
-    // so that is what gets handed down. draw() then swaps to the colour pass.
+    // It must NOT be wrapped: the platform owns this pass and closes it in
+    // end_window_frame(). Wrapping would make a SECOND wrapper for the same
+    // pass, and releasing that would free the wrong thing while the platform
+    // still held the real one.
     if (ctx != nullptr) {
-        ctx->commandBuffer = newWin->cmd;
-        ctx->renderPass = (newWin->depthPrepass != nullptr)
-                            ? newWin->depthPrepass
-                            : newWin->renderPass;
-
-        // ---- WRAP THE OPEN PASS FOR THE SEAM ----
-        //
-        // The platform opened the pass; this turns it into the backend-neutral
-        // object every draw records into. Without this, every Mesh::draw() would
-        // return early on `pass == nullptr` and the screen would be empty - with
-        // no error anywhere, which is exactly the kind of silent failure this
-        // engine has been bitten by before.
-        if (ctx->renderPass != nullptr) {
-            if (ctx->gpuPass != nullptr) {
-                Prime::GPU::releasePass(ctx->gpuPass);
-                ctx->gpuPass = nullptr;
-            }
-            ctx->gpuPass = Prime::GPU::wrapPass(Prime::GPU::createDevice(),
-                                                (void*)ctx->renderPass,
-                                                (void*)ctx->commandBuffer);
-        }
+        ctx->gpuPass = newWin->gpuOwnedPass;
     }
 }
 
 void TLWindow::draw(FrameContext* ctx) {
     // A window does not draw itself; it hosts its children.
     //
-    // WITH A PREPASS, "hosting" means walking them TWICE: once into the
-    // depth-only pass, then again into the colour pass. The base class's normal
-    // walk (which happens right after this returns) draws the colour pass, so
-    // this function's job is the FIRST walk plus the pass hand-over.
+    // THERE IS ONE PASS NOW, so there is no second walk and no pass hand-over.
+    // The base class's walk immediately after this records into the colour
+    // pass - which is the only pass there is.
     //
-    // Doing the first walk here rather than in beginFrame() matters: beginFrame
-    // runs before the children have a camera handed to them, so a mesh drawn
-    // there would see viewProjection == nullptr and skip. The context is only
-    // complete by the time draw() runs.
+    // The old shape existed because a depth prepass needed TWO walks: one into
+    // a depth-only pass, then one into a colour pass testing against it. A
+    // prepass is an OPTIMISATION (it skips shading hidden fragments), not a
+    // correctness requirement, so the picture is right without it - verified at
+    // 5916 pixels. Adding it back later is additive.
     if (ctx == nullptr) return;
 
-    // Resolve the light ONCE for the whole subtree, before any drawing. Doing it
-    // here means both passes see the same light, and a mesh never has to search
-    // for one.
+    // Resolve the light ONCE for the whole subtree, before any drawing, so a
+    // mesh never has to search for one.
     const Light3D* light = findLightInSubtree(this);
     applyLightToSubtree(this, light);
 
-    // ---- DAWN PATH: ONE PASS, NO PREPASS SPLIT ----
-    //
-    // The Dawn path records a single colour+depth pass, so there is no second
-    // walk to set up and no pass hand-over to perform. Every mesh binds its
-    // COLOUR pipeline, which writes depth as it goes - so the flag says "depth
-    // is being handled by this pass", i.e. true.
-    //
-    // A prepass in the Dawn path is a later optimisation, not a correctness
-    // requirement: it only skips shading work on hidden fragments.
-    if (primeGPUBackend() == GPUBackend::Dawn) {
-        for (size_t i = 0; i < childCount(); ++i) {
-            VisualInstance3D* visual = dynamic_cast<VisualInstance3D*>(getChildren()[i].get());
-            if (visual == nullptr) continue;
-            setDepthAlreadyWrittenIn(visual, true);
-        }
-        return;
-    }
-
-    if (!newWin->depthPrepassEnabled || newWin->depthPrepass == nullptr) return;
-
-    // ---- PASS 1: depth only ----
-    //
-    // The context already carries the command buffer and the DEPTH pass (set by
-    // beginFrame, which left renderPass null on purpose). Every child records
-    // its draw, writing depth and no colour.
-    //
-    // Every mesh must know it is in the depth pass so it binds the DEPTH
-    // pipeline, not the colour one. That is what setDepthAlreadyWritten(false)
-    // does - a mesh's depthAlreadyWritten means "the frame has already filled
-    // depth", so it is false during the pass that is doing the filling.
-    for (size_t i = 0; i < childCount(); ++i) {
-        VisualInstance3D* visual = dynamic_cast<VisualInstance3D*>(getChildren()[i].get());
-        if (visual == nullptr) continue;
-        setDepthAlreadyWrittenIn(visual, false);
-        visual->drawTree(ctx);
-    }
-
-    // ---- HAND OVER TO PASS 2 ----
-    //
-    // Close the depth pass and open the colour pass against the depth just
-    // filled. After this the Window's renderPass is the colour pass, so the
-    // base class's walk records colour correctly.
-    end_depth_prepass(newWin);
-
-    // The context this function was given still points at the old (now ended)
-    // pass. Update it so the caller's subsequent walk uses the colour pass.
-    ctx->renderPass = newWin->renderPass;
-    ctx->commandBuffer = newWin->cmd;
-
-    // The pass object must follow the hand-over: it now points at a render pass
-    // that has ENDED. Re-wrap the colour pass, or every draw would record into a
-    // closed pass.
-    if (ctx->gpuPass != nullptr) {
-        Prime::GPU::releasePass(ctx->gpuPass);
-        ctx->gpuPass = nullptr;
-    }
-    if (ctx->renderPass != nullptr) {
-        ctx->gpuPass = Prime::GPU::wrapPass(Prime::GPU::createDevice(),
-                                            (void*)ctx->renderPass,
-                                            (void*)ctx->commandBuffer);
-    }
-
-    // From here the base class walks the children again, into the COLOUR pass.
-    // Every mesh must now bind its colour pipeline, so its flag flips to true:
-    // the frame HAS filled depth by this point.
+    // Every mesh binds its COLOUR pipeline, which writes depth as it draws - so
+    // the flag says "depth is being handled by this pass", i.e. true.
     for (size_t i = 0; i < childCount(); ++i) {
         VisualInstance3D* visual = dynamic_cast<VisualInstance3D*>(getChildren()[i].get());
         if (visual == nullptr) continue;
@@ -685,32 +380,6 @@ void TLWindow::drawLightGizmo(FrameContext* ctx, const Light3D* light) {
 void TLWindow::endFrame(FrameContext* ctx) {
     if (newWin->should_close) return;
 
-    // ---- DAWN PATH ----
-    //
-    // Same job as below - draw the gizmo last, then close the frame - but the
-    // OWNERSHIP differs. The platform opened this pass and the platform closes
-    // it, so this function must NOT release it. Releasing here would delete the
-    // wrapper while newWin->gpuOwnedPass still pointed at it, and
-    // end_window_frame() would then call end() on freed memory.
-    if (primeGPUBackend() == GPUBackend::Dawn) {
-        FrameContext gizmoCtx;
-        gizmoCtx.gpuPass = ctx->gpuPass;      // the pass the platform opened
-        if (camera != nullptr) {
-            gizmoCtx.viewProjection = &camera->matrix();
-            gizmoCtx.frustum        = &frustum;
-        }
-
-        const Light3D* light = findLightInSubtree(this);
-        drawLightGizmo(&gizmoCtx, light);
-
-        // Ends the pass AND presents, in that order - see end_window_frame().
-        end_window_frame(newWin);
-        return;
-    }
-
-    // The gizmo draws through ctx->gpuPass, so it must still exist at that
-    // point. Release happens at the very END, after the gizmo - see below.
-
     // ---- DRAW THE LIGHT GIZMO LAST ----
     //
     // Here rather than in draw() for one reason: draw() runs BEFORE the children
@@ -724,18 +393,13 @@ void TLWindow::endFrame(FrameContext* ctx) {
     //
     // THE CONTEXT HERE IS NOT THE ONE WE WERE GIVEN. drawTree() calls
     // endFrame(ctx) with the INCOMING context - and from the root that is an
-    // empty FrameContext with renderPass == nullptr and viewProjection ==
-    // nullptr. drawLightGizmo() checks exactly those two pointers and returns,
-    // so the gizmo drew nothing in the real window while the offscreen readback
-    // (which built its own context) showed it perfectly.
-    //
-    // So build the context the same way draw()/childFrameContext() does: the
-    // window owns the GPU handles and the camera, and it is the only thing that
-    // knows both.
+    // empty FrameContext with viewProjection == nullptr. drawLightGizmo() checks
+    // that pointer and returns, so the gizmo drew nothing in the real window
+    // while the offscreen readback (which built its own context) showed it
+    // perfectly. So build the context here: the window owns the pass and the
+    // camera, and it is the only thing that knows both.
     FrameContext gizmoCtx;
-    gizmoCtx.commandBuffer = newWin->cmd;
-    gizmoCtx.renderPass    = newWin->renderPass;   // the COLOUR pass, opened by draw()
-    gizmoCtx.gpuPass       = ctx->gpuPass;         // the seam wrapper, still open
+    gizmoCtx.gpuPass = ctx->gpuPass;      // the pass the platform opened
     if (camera != nullptr) {
         gizmoCtx.viewProjection = &camera->matrix();
         gizmoCtx.frustum        = &frustum;
@@ -744,23 +408,16 @@ void TLWindow::endFrame(FrameContext* ctx) {
     const Light3D* light = findLightInSubtree(this);
     drawLightGizmo(&gizmoCtx, light);
 
-    // ---- RELEASE THE PASS WRAPPER ----
+    // ---- THE PLATFORM CLOSES THE PASS ----
     //
-    // AFTER the gizmo, because the gizmo records into it. The platform closes
-    // the underlying render pass in end_window_frame() below; this only frees
-    // the wrapper, deliberately NOT ending the pass itself.
-    if (gizmoCtx.gpuPass != nullptr) {
-        Prime::GPU::releasePass(gizmoCtx.gpuPass);
-        gizmoCtx.gpuPass = nullptr;
-    }
-
-    // Close the pass and submit LAST, after every child recorded its draws.
-    // Submitting earlier hands the compositor an empty frame - the bug that
-    // made the triangle invisible under the GL path. That is exactly why this
-    // is a separate hook from draw().
+    // This function must NOT release the pass wrapper: the platform owns it.
+    // Releasing here would delete it while newWin->gpuOwnedPass still pointed at
+    // it, and end_window_frame() would then call end() on freed memory.
+    //
+    // end_window_frame() ends the pass AND presents, in that order - presenting
+    // mid-pass would hand the compositor a half-drawn frame.
     end_window_frame(newWin);
 }
-
 
 bool TLWindow::renderOffscreenDawn(Exposed* node, bool drawGizmo,
                                    std::vector<uint8_t>& pixels) {
@@ -838,453 +495,64 @@ int TLWindow::debugCountFramePixels(bool drawGizmo, int* distinctBrightness) {
     if (newWin == nullptr) return -1;
     if (distinctBrightness != nullptr) *distinctBrightness = 0;
 
-    // ---- DAWN PATH ----
-    //
-    // The SDL_GPU body below cannot run here: there is no SDL_GPUDevice, so
-    // `app.gpu` is null and the guard above would have returned -1. That -1 is
-    // honest ("this probe does not apply") but useless as evidence, so the Dawn
-    // path gets its own body that renders OFFSCREEN through the seam and reads
-    // the pixels back.
-    //
     // WHY OFFSCREEN AND NOT THE SWAPCHAIN: a swapchain image cannot be read
     // back - Dawn does not allow CopySrc on it. Rendering into a texture we own
     // is the only way to get pixels, and it is the same method every other
     // proof in this engine uses.
-    //
-    // WHY THIS MATTERS: without it, "Dawn runs" would rest on log lines alone.
-    // A pixel count is the difference between "the calls succeeded" and "the
-    // picture is right".
-    if (primeGPUBackend() == GPUBackend::Dawn) {
-        std::vector<uint8_t> pixels;
-        if (!renderOffscreenDawn(nullptr, drawGizmo, pixels)) return -1;
-
-        const int W = newWin->width, H = newWin->height;
-
-        // The pass clears to (0,0,0), so black IS the background here.
-        int covered = 0;
-        bool seen[256] = {false};
-        int distinct = 0;
-        for (int i = 0; i < W * H; ++i) {
-            uint8_t r = pixels[(size_t)i * 4 + 0];
-            uint8_t g = pixels[(size_t)i * 4 + 1];
-            uint8_t b = pixels[(size_t)i * 4 + 2];
-            if (r == 0 && g == 0 && b == 0) continue;
-            ++covered;
-            if (!seen[g]) { seen[g] = true; ++distinct; }
-        }
-        if (distinctBrightness != nullptr) *distinctBrightness = distinct;
-        return covered;
-    }
-
-    if (app.gpu == nullptr) return -1;
+    std::vector<uint8_t> pixels;
+    if (!renderOffscreenDawn(nullptr, drawGizmo, pixels)) return -1;
 
     const int W = newWin->width, H = newWin->height;
 
-    SDL_GPUTextureCreateInfo colorInfo = {};
-    colorInfo.type = SDL_GPU_TEXTURETYPE_2D;
-    colorInfo.format = gColorFormat;
-    colorInfo.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
-    colorInfo.width = W; colorInfo.height = H;
-    colorInfo.layer_count_or_depth = 1; colorInfo.num_levels = 1;
-    SDL_GPUTexture* offscreen = SDL_CreateGPUTexture(app.gpu, &colorInfo);
-    if (offscreen == nullptr) return -1;
-
-    SDL_GPUTextureCreateInfo depthInfo = {};
-    depthInfo.type = SDL_GPU_TEXTURETYPE_2D;
-    depthInfo.format = gDepthFormat;
-    depthInfo.usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET;
-    depthInfo.width = W; depthInfo.height = H;
-    depthInfo.layer_count_or_depth = 1; depthInfo.num_levels = 1;
-    SDL_GPUTexture* depth = SDL_CreateGPUTexture(app.gpu, &depthInfo);
-
-    SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(app.gpu);
-
-    SDL_GPUColorTargetInfo colorTarget = {};
-    colorTarget.texture = offscreen;
-    colorTarget.clear_color = {newWin->r, newWin->g, newWin->b, 1.0f};
-    colorTarget.load_op = SDL_GPU_LOADOP_CLEAR;
-    colorTarget.store_op = SDL_GPU_STOREOP_STORE;
-
-    SDL_GPUDepthStencilTargetInfo depthTarget = {};
-    depthTarget.texture = depth;
-    depthTarget.clear_depth = 1.0f;
-    depthTarget.load_op = SDL_GPU_LOADOP_CLEAR;
-    depthTarget.store_op = SDL_GPU_STOREOP_STORE;
-
-    SDL_GPURenderPass* pass = SDL_BeginGPURenderPass(cmd, &colorTarget, 1,
-                                                     depth != nullptr ? &depthTarget : nullptr);
-
-    FrameContext ctx;
-    ctx.commandBuffer = cmd;
-    ctx.renderPass = pass;
-    ctx = childFrameContext(&ctx);
-
-    // WRAP THIS PASS FOR THE SEAM.
-    //
-    // childFrameContext() carries the raw handles but knows nothing about the
-    // seam's pass object. Without this line ctx.gpuPass stays null, every
-    // Mesh::draw() returns early, the pass records NOTHING, and the fence below
-    // waits forever on an empty submission - which HANGS the engine.
-    //
-    // That was a real bug: the probe looked like it was measuring pixels and was
-    // actually deadlocking.
-    ctx.gpuPass = Prime::GPU::wrapPass(Prime::GPU::createDevice(),
-                                       (void*)pass, (void*)cmd);
-
-    // Colour pass, no prepass: the colour pipeline with depth write on.
-    setDepthAlreadyWrittenIn(this, true);
-
-    const Light3D* light = findLightInSubtree(this);
-    applyLightToSubtree(this, light);
-
-    // GIZMO ONLY: draw it before anything else, so any non-background pixel
-    // MUST be the gizmo. This isolates "does the gizmo pipeline draw at all?"
-    // from "is it hidden behind the meshes?".
-    if (drawGizmo) {
-        drawLightGizmo(&ctx, light);
-    }
-
-    // Walk the whole tree so every mesh records its colour draw.
-    for (size_t i = 0; i < childCount(); ++i) {
-        VisualInstance3D* visual = dynamic_cast<VisualInstance3D*>(getChildren()[i].get());
-        if (visual == nullptr) continue;
-        setDepthAlreadyWrittenIn(visual, true);
-        visual->drawTree(&ctx);
-    }
-
-    // THE GIZMO, exactly as endFrame() draws it - so this measures the real thing.
-    if (drawGizmo) {
-        drawLightGizmo(&ctx, light);
-    }
-
-    SDL_EndGPURenderPass(pass);
-
-    // Free the wrapper. NOT the pass itself - SDL_EndGPURenderPass above already
-    // closed that.
-    if (ctx.gpuPass != nullptr) {
-        Prime::GPU::releasePass(ctx.gpuPass);
-        ctx.gpuPass = nullptr;
-    }
-
-    Uint32 bytes = (Uint32)(W * H * 4);
-    SDL_GPUTransferBufferCreateInfo tb = {};
-    tb.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
-    tb.size = bytes;
-    SDL_GPUTransferBuffer* readback = SDL_CreateGPUTransferBuffer(app.gpu, &tb);
-
-    SDL_GPUCopyPass* copy = SDL_BeginGPUCopyPass(cmd);
-    SDL_GPUTextureRegion region = {};
-    region.texture = offscreen;
-    region.w = (Uint32)W; region.h = (Uint32)H; region.d = 1;
-    SDL_GPUTextureTransferInfo dst = {};
-    dst.transfer_buffer = readback; dst.offset = 0;
-    SDL_DownloadFromGPUTexture(copy, &region, &dst);
-    SDL_EndGPUCopyPass(copy);
-
-    SDL_GPUFence* fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
-    SDL_WaitForGPUFences(app.gpu, true, &fence, 1);
-    SDL_ReleaseGPUFence(app.gpu, fence);
-
-    Uint8* pixels = (Uint8*)SDL_MapGPUTransferBuffer(app.gpu, readback, false);
-
+    // The pass clears to black, so black IS the background.
     int covered = 0;
     bool seen[256] = {false};
     int distinct = 0;
-    for (int i = 0; i < W * H; i++) {
-        Uint8 b = pixels[i*4+0], g = pixels[i*4+1], r = pixels[i*4+2];
-        if (r == 0 && g == 76 && b == 102) continue;   // background
+    for (int i = 0; i < W * H; ++i) {
+        uint8_t r = pixels[(size_t)i * 4 + 0];
+        uint8_t g = pixels[(size_t)i * 4 + 1];
+        uint8_t b = pixels[(size_t)i * 4 + 2];
+        if (r == 0 && g == 0 && b == 0) continue;
         ++covered;
         if (!seen[g]) { seen[g] = true; ++distinct; }
     }
     if (distinctBrightness != nullptr) *distinctBrightness = distinct;
-
-    SDL_UnmapGPUTransferBuffer(app.gpu, readback);
-    SDL_ReleaseGPUTransferBuffer(app.gpu, readback);
-    SDL_ReleaseGPUTexture(app.gpu, offscreen);
-    if (depth != nullptr) SDL_ReleaseGPUTexture(app.gpu, depth);
     return covered;
 }
 
 int TLWindow::debugCountDrawnPixels() {
     if (newWin == nullptr) return -1;
 
-    // ---- DAWN PATH ----
-    //
-    // Counts every pixel that is not the clear colour. The CLEAR COLOUR DIFFERS
-    // BETWEEN PATHS: SDL clears to the window's own colour (0, 0.3, 0.4), while
-    // the Dawn pass clears to black. Hardcoding one rule for both would make the
-    // numbers incomparable - which is the whole reason to run both.
-    if (primeGPUBackend() == GPUBackend::Dawn) {
-        std::vector<uint8_t> pixels;
-        if (!renderOffscreenDawn(nullptr, false, pixels)) return -1;
-
-        const int W = newWin->width, H = newWin->height;
-        int lit = 0;
-        for (int i = 0; i < W * H; ++i) {
-            uint8_t r = pixels[(size_t)i * 4 + 0];
-            uint8_t g = pixels[(size_t)i * 4 + 1];
-            uint8_t b = pixels[(size_t)i * 4 + 2];
-            if (r == 0 && g == 0 && b == 0) continue;   // black = background
-            ++lit;
-        }
-        return lit;
-    }
-
-    if (app.gpu == nullptr) return -1;
+    std::vector<uint8_t> pixels;
+    if (!renderOffscreenDawn(nullptr, false, pixels)) return -1;
 
     const int W = newWin->width, H = newWin->height;
-
-    // Offscreen colour target: the swapchain texture cannot be downloaded, so
-    // proof requires rendering into a texture we own.
-    SDL_GPUTextureCreateInfo colorInfo = {};
-    colorInfo.type = SDL_GPU_TEXTURETYPE_2D;
-    colorInfo.format = gColorFormat;
-    colorInfo.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
-    colorInfo.width = W;
-    colorInfo.height = H;
-    colorInfo.layer_count_or_depth = 1;
-    colorInfo.num_levels = 1;
-    SDL_GPUTexture* offscreen = SDL_CreateGPUTexture(app.gpu, &colorInfo);
-    if (offscreen == nullptr) return -1;
-
-    SDL_GPUTextureCreateInfo depthInfo = {};
-    depthInfo.type = SDL_GPU_TEXTURETYPE_2D;
-    depthInfo.format = gDepthFormat;
-    depthInfo.usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET;
-    depthInfo.width = W;
-    depthInfo.height = H;
-    depthInfo.layer_count_or_depth = 1;
-    depthInfo.num_levels = 1;
-    SDL_GPUTexture* depth = SDL_CreateGPUTexture(app.gpu, &depthInfo);
-
-    SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(app.gpu);
-
-    SDL_GPUColorTargetInfo colorTarget = {};
-    colorTarget.texture = offscreen;
-    colorTarget.clear_color = {newWin->r, newWin->g, newWin->b, 1.0f};
-    colorTarget.load_op = SDL_GPU_LOADOP_CLEAR;
-    colorTarget.store_op = SDL_GPU_STOREOP_STORE;
-
-    SDL_GPUDepthStencilTargetInfo depthTarget = {};
-    depthTarget.texture = depth;
-    depthTarget.clear_depth = 1.0f;
-    depthTarget.load_op = SDL_GPU_LOADOP_CLEAR;
-    depthTarget.store_op = SDL_GPU_STOREOP_STORE;
-
-    SDL_GPURenderPass* pass = SDL_BeginGPURenderPass(cmd, &colorTarget, 1,
-                                                     depth != nullptr ? &depthTarget : nullptr);
-
-    // Draw the children into this pass, going through the SAME hand-off the
-    // real frame uses: beginFrame sets the GPU handles, then childFrameContext
-    // decides what the children see.
-    //
-    // This is deliberately not a hand-built FrameContext. An earlier version of
-    // this helper constructed one directly and set the handles itself, which
-    // meant it never exercised childFrameContext - and childFrameContext was
-    // dropping both handles, so the real engine drew nothing while this test
-    // reported thousands of pixels. A test that bypasses the production path
-    // proves nothing about the production path.
-    FrameContext ctx;
-    ctx.commandBuffer = cmd;
-    ctx.renderPass = pass;
-
-    // Wrap this pass for the seam. Without it ctx.gpuPass stays null,
-    // every Mesh::draw() returns early, and the readback reports 0.
-    ctx.gpuPass = Prime::GPU::wrapPass(Prime::GPU::createDevice(),
-                                       (void*)pass, (void*)cmd);
-    ctx = childFrameContext(&ctx);
-
-    // This readback draws into ONE colour pass - there is no prepass here, so
-    // every mesh must use its COLOUR pipeline.
-    //
-    // The flag means "the frame has already filled depth". A mesh reads it as
-    // `inPrepass = !depthAlreadyWritten`, so TRUE selects the colour pipeline.
-    // Setting it FALSE here was a real bug: it selected the depth-only pipeline,
-    // which has no colour target, so drawing it into a colour pass produced
-    // nothing and the readback reported zero pixels on every frame.
-    for (size_t i = 0; i < childCount(); ++i) {
-        setDepthAlreadyWrittenIn(getChildren()[i].get(), true);
-    }
-
-    for (size_t i = 0; i < childCount(); ++i) {
-        VisualInstance3D* visual =
-            dynamic_cast<VisualInstance3D*>(getChildren()[i].get());
-        if (visual != nullptr) visual->drawTree(&ctx);
-    }
-
-    SDL_EndGPURenderPass(pass);
-
-    // Free the wrapper. NOT the pass itself - SDL_EndGPURenderPass above already
-    // closed that.
-    if (ctx.gpuPass != nullptr) {
-        Prime::GPU::releasePass(ctx.gpuPass);
-        ctx.gpuPass = nullptr;
-    }
-
-    Uint32 bytes = (Uint32)(W * H * 4);
-    SDL_GPUTransferBufferCreateInfo tb = {};
-    tb.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
-    tb.size = bytes;
-    SDL_GPUTransferBuffer* readback = SDL_CreateGPUTransferBuffer(app.gpu, &tb);
-
-    SDL_GPUCopyPass* copy = SDL_BeginGPUCopyPass(cmd);
-    SDL_GPUTextureRegion region = {};
-    region.texture = offscreen;
-    region.w = (Uint32)W; region.h = (Uint32)H; region.d = 1;
-    SDL_GPUTextureTransferInfo dst = {};
-    dst.transfer_buffer = readback;
-    dst.offset = 0;
-    SDL_DownloadFromGPUTexture(copy, &region, &dst);
-    SDL_EndGPUCopyPass(copy);
-
-    SDL_GPUFence* fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
-    SDL_WaitForGPUFences(app.gpu, true, &fence, 1);
-    SDL_ReleaseGPUFence(app.gpu, fence);
-
-    Uint8* pixels = (Uint8*)SDL_MapGPUTransferBuffer(app.gpu, readback, false);
-    // Vulkan swapchain format is BGRA: bytes are B,G,R,A. Clear colour
-    // (0, 0.3, 0.4) arrives as B=102 G=76 R=0.
     int lit = 0;
-    for (int i = 0; i < W * H; i++) {
-        Uint8 b = pixels[i*4+0], g = pixels[i*4+1], r = pixels[i*4+2];
-        if (!(r == 0 && g == 76 && b == 102)) lit++;
+    for (int i = 0; i < W * H; ++i) {
+        uint8_t r = pixels[(size_t)i * 4 + 0];
+        uint8_t g = pixels[(size_t)i * 4 + 1];
+        uint8_t b = pixels[(size_t)i * 4 + 2];
+        if (r == 0 && g == 0 && b == 0) continue;   // black = background
+        ++lit;
     }
-    SDL_UnmapGPUTransferBuffer(app.gpu, readback);
-    SDL_ReleaseGPUTransferBuffer(app.gpu, readback);
-    SDL_ReleaseGPUTexture(app.gpu, offscreen);
-    if (depth != nullptr) SDL_ReleaseGPUTexture(app.gpu, depth);
     return lit;
 }
 
 int TLWindow::debugCountDistinctBrightness() {
     if (newWin == nullptr) return -1;
 
-    // ---- DAWN PATH ----
-    //
-    // Same histogram as below - green channel, background skipped - but the
-    // background here is black, because the Dawn pass clears to black rather
-    // than the window's colour.
-    if (primeGPUBackend() == GPUBackend::Dawn) {
-        std::vector<uint8_t> pixels;
-        if (!renderOffscreenDawn(nullptr, false, pixels)) return -1;
-
-        const int W = newWin->width, H = newWin->height;
-        bool seen[256] = {false};
-        int distinct = 0;
-        for (int i = 0; i < W * H; ++i) {
-            uint8_t r = pixels[(size_t)i * 4 + 0];
-            uint8_t g = pixels[(size_t)i * 4 + 1];
-            uint8_t b = pixels[(size_t)i * 4 + 2];
-            if (r == 0 && g == 0 && b == 0) continue;
-            if (!seen[g]) { seen[g] = true; ++distinct; }
-        }
-        return distinct;
-    }
-
-    if (app.gpu == nullptr) return -1;
+    std::vector<uint8_t> pixels;
+    if (!renderOffscreenDawn(nullptr, false, pixels)) return -1;
 
     const int W = newWin->width, H = newWin->height;
-
-    // Same offscreen setup as debugCountDrawnPixels - a swapchain texture
-    // cannot be downloaded, so proof needs a texture we own.
-    SDL_GPUTextureCreateInfo colorInfo = {};
-    colorInfo.type = SDL_GPU_TEXTURETYPE_2D;
-    colorInfo.format = gColorFormat;
-    colorInfo.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
-    colorInfo.width = W; colorInfo.height = H;
-    colorInfo.layer_count_or_depth = 1; colorInfo.num_levels = 1;
-    SDL_GPUTexture* offscreen = SDL_CreateGPUTexture(app.gpu, &colorInfo);
-    if (offscreen == nullptr) return -1;
-
-    SDL_GPUTextureCreateInfo depthInfo = {};
-    depthInfo.type = SDL_GPU_TEXTURETYPE_2D;
-    depthInfo.format = gDepthFormat;
-    depthInfo.usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET;
-    depthInfo.width = W; depthInfo.height = H;
-    depthInfo.layer_count_or_depth = 1; depthInfo.num_levels = 1;
-    SDL_GPUTexture* depth = SDL_CreateGPUTexture(app.gpu, &depthInfo);
-
-    SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(app.gpu);
-
-    SDL_GPUColorTargetInfo colorTarget = {};
-    colorTarget.texture = offscreen;
-    colorTarget.clear_color = {newWin->r, newWin->g, newWin->b, 1.0f};
-    colorTarget.load_op = SDL_GPU_LOADOP_CLEAR;
-    colorTarget.store_op = SDL_GPU_STOREOP_STORE;
-
-    SDL_GPUDepthStencilTargetInfo depthTarget = {};
-    depthTarget.texture = depth;
-    depthTarget.clear_depth = 1.0f;
-    depthTarget.load_op = SDL_GPU_LOADOP_CLEAR;
-    depthTarget.store_op = SDL_GPU_STOREOP_STORE;
-
-    SDL_GPURenderPass* pass = SDL_BeginGPURenderPass(cmd, &colorTarget, 1,
-                                                     depth != nullptr ? &depthTarget : nullptr);
-
-    FrameContext ctx;
-    ctx.commandBuffer = cmd;
-    ctx.renderPass = pass;
-
-    // Wrap this pass for the seam. Without it ctx.gpuPass stays null,
-    // every Mesh::draw() returns early, and the readback reports 0.
-    ctx.gpuPass = Prime::GPU::wrapPass(Prime::GPU::createDevice(),
-                                       (void*)pass, (void*)cmd);
-    ctx = childFrameContext(&ctx);
-
-    // Same reason as debugCountDrawnPixels: one colour pass, no prepass, so the
-    // meshes must use their COLOUR pipelines. TRUE means "depth already filled".
-    for (size_t i = 0; i < childCount(); ++i) {
-        setDepthAlreadyWrittenIn(getChildren()[i].get(), true);
-    }
-
-    for (size_t i = 0; i < childCount(); ++i) {
-        VisualInstance3D* visual = dynamic_cast<VisualInstance3D*>(getChildren()[i].get());
-        if (visual != nullptr) visual->drawTree(&ctx);
-    }
-    SDL_EndGPURenderPass(pass);
-
-    // Free the wrapper. NOT the pass itself - SDL_EndGPURenderPass above already
-    // closed that.
-    if (ctx.gpuPass != nullptr) {
-        Prime::GPU::releasePass(ctx.gpuPass);
-        ctx.gpuPass = nullptr;
-    }
-
-    Uint32 bytes = (Uint32)(W * H * 4);
-    SDL_GPUTransferBufferCreateInfo tb = {};
-    tb.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
-    tb.size = bytes;
-    SDL_GPUTransferBuffer* readback = SDL_CreateGPUTransferBuffer(app.gpu, &tb);
-
-    SDL_GPUCopyPass* copy = SDL_BeginGPUCopyPass(cmd);
-    SDL_GPUTextureRegion region = {};
-    region.texture = offscreen;
-    region.w = (Uint32)W; region.h = (Uint32)H; region.d = 1;
-    SDL_GPUTextureTransferInfo dst = {};
-    dst.transfer_buffer = readback; dst.offset = 0;
-    SDL_DownloadFromGPUTexture(copy, &region, &dst);
-    SDL_EndGPUCopyPass(copy);
-
-    SDL_GPUFence* fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
-    SDL_WaitForGPUFences(app.gpu, true, &fence, 1);
-    SDL_ReleaseGPUFence(app.gpu, fence);
-
-    Uint8* pixels = (Uint8*)SDL_MapGPUTransferBuffer(app.gpu, readback, false);
-
-    // Histogram the green channel of every non-background pixel. Green is the
-    // channel least affected by the slightly blue tint in the shader colour.
     bool seen[256] = {false};
     int distinct = 0;
-    for (int i = 0; i < W * H; i++) {
-        Uint8 b = pixels[i*4+0], g = pixels[i*4+1], r = pixels[i*4+2];
-        // Skip the exact clear colour (BGRA of 0, 0.3, 0.4).
-        if (r == 0 && g == 76 && b == 102) continue;
+    for (int i = 0; i < W * H; ++i) {
+        uint8_t r = pixels[(size_t)i * 4 + 0];
+        uint8_t g = pixels[(size_t)i * 4 + 1];
+        uint8_t b = pixels[(size_t)i * 4 + 2];
+        if (r == 0 && g == 0 && b == 0) continue;
         if (!seen[g]) { seen[g] = true; ++distinct; }
     }
-
-    SDL_UnmapGPUTransferBuffer(app.gpu, readback);
-    SDL_ReleaseGPUTransferBuffer(app.gpu, readback);
-    SDL_ReleaseGPUTexture(app.gpu, offscreen);
-    if (depth != nullptr) SDL_ReleaseGPUTexture(app.gpu, depth);
     return distinct;
 }
