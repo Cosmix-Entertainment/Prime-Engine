@@ -41,6 +41,25 @@
 // The window's clear colour, kept on the Window so a node can read it.
 struct Window;
 
+// Forward declarations of the GPU seam's objects. The platform layer owns
+// WINDOWING and therefore owns the swapchain - but it holds seam pointers, not
+// backend types, so this header stays free of Dawn and SDL_GPU specifics.
+namespace Prime::GPU { class Swapchain; class Texture; class Pass; class Device; }
+
+// Which GPU backend to render through.
+//
+// WHY THIS LIVES IN THE PLATFORM LAYER: the backend choice affects how the
+// window is created (Dawn needs native handles; SDL_GPU claims the window for
+// its own device). So the decision has to be made before either happens.
+enum class GPUBackend {
+    SDL,    // SDL_GPU, the original path
+    Dawn,   // WebGPU via Dawn
+};
+
+// The backend selected for this run, from PRIME_GPU_BACKEND=dawn|sdl.
+// Defaults to SDL, so an unset environment behaves exactly as before.
+GPUBackend primeGPUBackend();
+
 // Everything shared by all windows: the GPU device and a couple of globals.
 //
 // SDL_GPUDevice is the analogue of the EGL display+context pair. There is one
@@ -85,6 +104,52 @@ struct Window {
     // without relying on an event arriving.
     int depthTextureWidth = 0;
     int depthTextureHeight = 0;
+
+    // ---- Depth prepass ----
+    //
+    // When enabled, a frame is TWO render passes instead of one:
+    //
+    //   pass 1  depth only      - no colour target, writes depth
+    //   pass 2  colour          - tests against that depth, does NOT write it
+    //
+    // The win: in pass 2, a fragment that is behind something nearer fails the
+    // depth test and is discarded BEFORE its fragment shader runs. Without a
+    // prepass that shader would run and the result be overwritten. So the
+    // prepass trades one cheap depth-only rasterisation for skipping expensive
+    // shading on every hidden fragment.
+    //
+    // It only pays when there is OVERDRAW - geometry drawn more than once per
+    // pixel. With a handful of separated objects it is a small loss, which is
+    // why it is a flag rather than always-on.
+    bool depthPrepassEnabled = true;
+
+    // The depth-only pass, open only between begin_depth_prepass() and
+    // end_depth_prepass().
+    SDL_GPURenderPass* depthPrepass = nullptr;
+
+    // Set while the colour pass is recording, so a mesh knows to disable depth
+    // WRITES (the prepass already filled them). Depth TEST stays on, which is
+    // what skips hidden fragments.
+    bool depthAlreadyWritten = false;
+
+    // ---- DAWN PATH ----
+    //
+    // Only valid when primeGPUBackend() == GPUBackend::Dawn. The SDL_GPU fields
+    // above stay null in that case, and these stay null in the SDL case - the
+    // two paths never mix within one window.
+    //
+    // WHY THE PLATFORM HOLDS THESE: the swapchain is tied to a window, and the
+    // window is the platform's. The rendering layer never sees the window, so it
+    // cannot create a swapchain itself.
+    Prime::GPU::Swapchain* gpuSwapchain = nullptr;
+
+    // The depth texture for this window. Dawn has no equivalent of SDL_GPU's
+    // per-window depth texture, so it is created and tracked here.
+    Prime::GPU::Texture* gpuDepth = nullptr;
+
+    // The seam pass the platform opened this frame. end_window_frame() closes
+    // it. Null outside a frame.
+    Prime::GPU::Pass* gpuOwnedPass = nullptr;
 };
 
 // Bring up SDL and create the GPU device. Returns false on failure.
@@ -99,6 +164,34 @@ Window* create_window(const char* title, int width, int height, float r, float g
 void begin_window_frame(Window* window);
 void end_window_frame(Window* window);
 
+// Close the depth-only pass and open the colour pass against the depth it just
+// filled. Called between the two draws when a prepass is enabled; a no-op
+// otherwise.
+void end_depth_prepass(Window* window);
+
 void destroy_window(Window* window);
 void cleanup_sdl();
+
+// ---------------------------------------------------------------------------
+// Accessors for the GPU seam (Engine/Rendering/GPU/)
+// ---------------------------------------------------------------------------
+//
+// The seam must not read SDL globals directly - that would put SDL back into
+// engine code, which is the thing the seam exists to remove. These three small
+// functions are the entire SDL surface the seam needs. Keeping them HERE rather
+// than in the seam means the seam knows nothing about SDL.
+//
+// WHY NOT JUST `extern` THE GLOBALS: because a global can change under you
+// (gColorFormat is set when the window is created), and a function makes that
+// fact visible. A caller that reads a stale global builds a pipeline for the
+// wrong format and draws nothing, silently.
+
+// The one GPU device for the process, or nullptr before init_sdl_gpu().
+SDL_GPUDevice* primeSDLGPUDevice();
+
+// The swapchain's colour format. Valid only after a window exists.
+SDL_GPUTextureFormat primeSDLSwapchainFormat();
+
+// The depth format depth textures use.
+SDL_GPUTextureFormat primeSDLDepthFormat();
 

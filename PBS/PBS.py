@@ -18,6 +18,21 @@ import platform
 
 required_libraries = ["SDL3"]
 
+# ---- Dawn / WebGPU ----
+#
+# The engine links BOTH GPU backends so PRIME_GPU_BACKEND=dawn|sdl can switch at
+# runtime. That makes Dawn a hard BUILD dependency: without these paths,
+# GPU_Dawn.cpp cannot find webgpu/webgpu_cpp.h and the link fails on webgpu
+# symbols.
+#
+# THE LINK LINE IS THE FRAGILE PART. Dawn is a static library that pulls in
+# abseil, and every libabsl_*.a must be inside --start-group/--end-group because
+# abseil's pieces reference each other CIRCULARLY. A single pass leaves
+# unresolved absl::lts_* symbols. This exact mistake cost time in Tests/DawnProof.
+DAWN_ROOT = Path(os.environ.get("VCPKG_ROOT", str(Path.home() / "vcpkg"))) \
+            / "installed" / "x64-linux"
+DAWN_AVAILABLE = (DAWN_ROOT / "include" / "webgpu" / "webgpu_cpp.h").is_file()
+
 arguments = argparse.ArgumentParser(description="Prime's Build System")
 
 arguments.add_argument("--WithExecute", action="store_true")
@@ -39,6 +54,8 @@ args = arguments.parse_args()
 project_dir: Path = Path(__file__).resolve().parent.parent
 
 included_directories = []
+
+library_directories = []
 
 included_files = []
 
@@ -228,6 +245,24 @@ for each in required_libraries:
 
 for each in included_directories:
     command.append(f"-I{each}")
+
+for each in library_directories:
+    command.append(f"-L{each}")
+
+if DAWN_AVAILABLE:
+    command.append(f"-I{DAWN_ROOT / 'include'}")
+    command.append(f"-L{DAWN_ROOT / 'lib'}")
+
+    # abseil first, inside one group, because its libraries depend on each other
+    # circularly. `libabsl_base.a` -> stem is `libabsl_base` -> [3:] is
+    # `absl_base`, which is what -l wants.
+    absl = sorted(p.stem[3:] for p in (DAWN_ROOT / "lib").glob("libabsl_*.a"))
+    command += ["-Wl,--start-group", "-lwebgpu_dawn"]
+    command += [f"-l{a}" for a in absl]
+    command += ["-lvulkan", "-Wl,--end-group", "-lpthread", "-ldl"]
+    output(f"Linking Dawn from {DAWN_ROOT} ({len(absl)} abseil libraries)")
+else:
+    output(f"WARNING: Dawn not found at {DAWN_ROOT} - GPU_Dawn.cpp cannot build")
 output_binary = project_dir / "bin" / "PrimeEngine"
 # g++ will not create a missing output directory, so make it here. Without this
 # a fresh clone fails at link with "cannot open output file".

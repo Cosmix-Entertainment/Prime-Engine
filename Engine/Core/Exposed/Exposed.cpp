@@ -57,7 +57,16 @@ void Exposed::ready() {
 }
 
 void Exposed::update() {
-    TriggerCall("Updated");
+    // DELIBERATELY EMPTY.
+    //
+    // This used to TriggerCall("Updated"), which meant every node that did not
+    // override update() logged a line EVERY FRAME. A Light3D, which has no
+    // per-frame behaviour at all, produced 286 lines in five seconds - the log
+    // became unreadable and the I/O cost real time for no information.
+    //
+    // The rule: a per-frame log line must say something that CHANGES. "Updated"
+    // is true of every node on every frame, so it says nothing. Subclasses that
+    // do real work can log when they actually change something.
 }
 
 void Exposed::listenFor(const EventType& type) {

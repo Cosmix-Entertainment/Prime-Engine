@@ -1,4 +1,6 @@
 
 include file "Engine/main.cpp"
 
+include directory "Engine/"
+
 using "Engine/Engine.pbs"

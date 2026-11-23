@@ -4,10 +4,15 @@
 // result as byte arrays. If this include fails, the shader step did not run -
 // check Generated/Shaders/triangle.h exists.
 #include "../../../../Generated/Shaders/triangle.h"
+#include "../../../../Generated/Shaders/depth_prepass.h"
 
 #include "../../../Platform/SDL/platform.h"
 
 #include "../../../Core/Resources/Loaders/ObjLoader.hpp"
+
+// Frustum is dereferenced in draw() for the culling test, so the definition
+// is needed here even though VisualInstance3D.hpp only forward-declares it.
+#include "../../../Core/Math/Frustum.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -25,14 +30,10 @@
 // triangle.slang. That coupling is the thing that breaks silently when a
 // struct changes and a shader does not: the pipeline still builds, and the
 // geometry draws with garbage normals or scrambled positions.
-static const SDL_GPUVertexAttribute kVertexAttributes[] = {
-    // location 0 -> POSITION
-    { 0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, 0 },
-    // location 1 -> NORMAL
-    { 1, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, 12 },
-    // location 2 -> TEXCOORD0
-    { 2, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, 24 },
-};
+// The attribute table moved into the GPU seam's SDL backend, because it is
+// backend detail: SDL wants an array of SDL_GPUVertexAttribute, WebGPU wants a
+// completely different structure. The engine now states only "3 attributes, 32
+// bytes per vertex", and each backend derives what it needs from that.
 
 Mesh::Mesh() {
     SetName("Mesh");
@@ -40,16 +41,44 @@ Mesh::Mesh() {
     // No components here: spawning a child from a constructor is unsafe, because
     // the object is not fully built and has no parent yet. OnReady() does it.
 
-    // Build the pipeline only. With no geometry loaded this mesh draws nothing,
-    // but the pipeline is ready for the first load() call.
-    shader.create(app.gpu,
+    // TWO pipelines, because the two passes want different fixed-function
+    // state and SDL bakes that state into the pipeline at creation time.
+    //
+    //   1. colour pipeline  - writes colour, TESTS depth, and writes depth only
+    //                         when no prepass will have filled it first
+    //   2. depth pipeline   - no colour target at all, writes depth, and its
+    //                         fragment shader does nothing
+    //
+    // THE COLOUR PIPELINE ALWAYS WRITES DEPTH.
+    //
+    // The tempting optimisation is depth-write OFF after a prepass, since the
+    // depth values are already correct. I built that first and it was WRONG:
+    // the same mesh is also drawn into the debug readback pass, which has no
+    // prepass, so a depth-write-off pipeline there fills nothing and the
+    // readback reports zero pixels. Verified as a real, reproducible bug.
+    //
+    // Keeping depth write ON costs a little bandwidth after a prepass and
+    // removes an entire class of "which pass am I in?" state from the pipeline.
+    // Correctness first; if the bandwidth ever matters, the fix is a THIRD
+    // pipeline used only by prepass frames, not a flag on this one.
+    // THE DEVICE COMES FROM THE SEAM NOW.
+    //
+    // Prime::GPU::createDevice() returns the one GPU connection; a Mesh does not
+    // touch app.gpu any more. This is what lets the same code run on Dawn - the
+    // mesh never learns which backend answered.
+    shader.create(Prime::GPU::createDevice(),
                   triangle_vs_spv, triangle_vs_spv_size,
                   triangle_fs_spv, triangle_fs_spv_size,
-                  (Uint32)sizeof(Prime::Vertex),
-                  kVertexAttributes,
-                  (Uint32)(sizeof(kVertexAttributes) / sizeof(kVertexAttributes[0])),
-                  gColorFormat, gDepthFormat,
+                  (uint32_t)sizeof(Prime::Vertex),
+                  3,                   // POSITION, NORMAL, TEXCOORD0
+                  Prime::GPU::TextureFormat::BGRA8Unorm,   // seam reads the real one
+                  Prime::GPU::TextureFormat::D32Float,
+                  true,                // depthWrite: always on
                   "triangle");
+
+    // The depth pipeline needs NO colour target, so it is created through a
+    // different path - see createDepthOnly below.
+    createDepthOnlyPipeline();
 
     TriggerCall("Mesh Created");
 }
@@ -62,14 +91,33 @@ Mesh::Mesh(const Prime::FileSystem::Path& modelPath) : Mesh() {
 }
 
 Mesh::~Mesh() {
-    // NOTE: no GPU buffer is released here any more. The buffer belongs to the
+    // NOTE: no GEOMETRY buffer is released here any more. That belongs to the
     // MeshResource, which releases it when the last mesh using it goes. This
     // mesh only drops its reference.
+    //
     TriggerCall("Mesh Deleted");
 }
 
+void Mesh::createDepthOnlyPipeline() {
+    depthShader.createDepthOnly(Prime::GPU::createDevice(),
+                                depth_prepass_vs_spv, depth_prepass_vs_spv_size,
+                                depth_prepass_fs_spv, depth_prepass_fs_spv_size,
+                                (uint32_t)sizeof(Prime::Vertex),
+                                3,
+                                Prime::GPU::TextureFormat::D32Float,
+                                "depth_prepass");
+}
+
+void Mesh::setLight(const Light3D* l) {
+    light = l;
+}
+
+void Mesh::setDepthAlreadyWritten(bool written) {
+    depthAlreadyWritten = written;
+}
+
 bool Mesh::load(const Prime::FileSystem::Path& modelPath) {
-    if (app.gpu == nullptr) {
+    if (Prime::GPU::createDevice() == nullptr) {
         Prime::log("Mesh", nullptr, "Cannot Load: No GPU Device");
         return false;
     }
@@ -77,7 +125,8 @@ bool Mesh::load(const Prime::FileSystem::Path& modelPath) {
     // Ask the cache. First request for this path parses and uploads; every
     // later request returns the SAME resource - no second parse, no second
     // upload, no second buffer in VRAM.
-    std::shared_ptr<Prime::MeshResource> loaded = Prime::resourceCache().getMesh(app.gpu, modelPath);
+    std::shared_ptr<Prime::MeshResource> loaded =
+        Prime::resourceCache().getMesh(Prime::GPU::createDevice(), modelPath);
     if (loaded == nullptr) {
         Prime::log("Mesh", getHandle().describe().c_str(),
             "Load Failed For '%s'", modelPath.str().c_str());
@@ -109,132 +158,257 @@ void Mesh::update() {
     t->rotation.z += spinSpeed.z * PRuntimeInfo::deltaTime;
 }
 
-// Builds this mesh's model matrix: translate * rotate * scale.
-// Rotation is applied as X then Y then Z, which is the usual convention.
-static Mat4 modelMatrix(const Vec3& position, const Vec3& rotation, const Vec3& scale) {
-    Mat4 rx, ry, rz;
-    float cx = std::cos(rotation.x), sx = std::sin(rotation.x);
-    float cy = std::cos(rotation.y), sy = std::sin(rotation.y);
-    float cz = std::cos(rotation.z), sz = std::sin(rotation.z);
-
-    rx.at(1,1) = cx; rx.at(1,2) = -sx;
-    rx.at(2,1) = sx; rx.at(2,2) =  cx;
-
-    ry.at(0,0) =  cy; ry.at(0,2) = sy;
-    ry.at(2,0) = -sy; ry.at(2,2) = cy;
-
-    rz.at(0,0) = cz; rz.at(0,1) = -sz;
-    rz.at(1,0) = sz; rz.at(1,1) =  cz;
-
-    return Mat4::translation(position) * (rz * (ry * rx)) * Mat4::scale(scale);
-}
-
 void Mesh::draw(FrameContext* ctx) {
+    // WHICH PASS AM I IN?
+    //
+    // The window walks its children TWICE when a prepass is on. The first walk
+    // records into the depth-only pass; the second into the colour pass. This
+    // mesh cannot tell which by looking at the FrameContext (both are valid
+    // passes), so it uses depthAlreadyWritten - which the window's flag set, and
+    // which the prepass hand-over flips between the two walks.
+    //
+    //   prepass pass  -> depthAlreadyWritten == false -> use the depth pipeline
+    //   colour pass   -> depthAlreadyWritten == true  -> use the colour pipeline
+    bool inPrepass = !depthAlreadyWritten;
+
     // Four separate reasons this mesh might draw nothing, each checked rather
     // than assumed. Silently skipping is better than dereferencing a null.
-    if (!shader.valid()) return;
+    if (inPrepass) {
+        if (!depthShader.valid()) return;
+    } else {
+        if (!shader.valid()) return;
+    }
     if (resource == nullptr || !resource->ready()) return;
 
     // No context at all, or no camera in it, means there is nothing to project
     // against. Skipping here is the honest outcome.
     if (ctx == nullptr || ctx->viewProjection == nullptr) return;
 
-    // The mesh cannot draw without a command buffer and an open render pass.
-    // Both come from the window, which opened them in beginFrame().
-    if (ctx->commandBuffer == nullptr || ctx->renderPass == nullptr) return;
+    // The mesh needs a PASS to record into - not a particular backend's handles.
+    //
+    // THIS CHECK USED TO DEMAND ctx->commandBuffer AND ctx->renderPass, which are
+    // SDL_GPU-only. Under Dawn the platform owns the encoder and both are null by
+    // design, so the check rejected EVERY draw and the probe read back 0 pixels
+    // with no error at all. The seam's pass is the backend-neutral answer and it
+    // is what draw() uses below anyway.
+    if (ctx->gpuPass == nullptr) return;
 
-    // The matrix the shader needs is projection * view * model. The camera
-    // already combined projection and view, so just multiply the model on the
-    // right (models are applied first to a column vector).
-    // The model matrix comes from the transform COMPONENT. With no transform
-    // there is nothing to position this mesh with, so identity is the honest
-    // choice - it draws at the origin, unrotated and unscaled.
-    Mat4 model;
-    if (Transform3D* t = transform()) {
-        model = modelMatrix(t->position, t->rotation, t->scaleFactor);
+    // ---- THE WORLD MATRIX, WITH COMPOSITION ----
+    //
+    // localMatrix() is this mesh's own transform. Multiplying it by the
+    // ancestor matrix that travelled down in the FrameContext puts it in WORLD
+    // space - so a mesh parented under another mesh follows it.
+    //
+    // WHY THIS IS HERE AND NOT IN Transform3D::update(): see the comment on
+    // FrameContext::parentWorld. In short, a Transform cannot see its owner's
+    // ancestor chain, and tick() runs before the ancestors have computed their
+    // matrices this frame - so doing it there would lag by a frame.
+    //
+    // With no ancestor (parentWorld == nullptr) this is exactly what it was
+    // before composition existed: the mesh's own local matrix, unchanged.
+    Mat4 model = worldMatrix(ctx->parentWorld);
+
+    // ---- FRUSTUM CULLING ----
+    //
+    // Skip this mesh entirely if its bounding sphere is outside the visible
+    // volume. Done BEFORE the mvp multiply and the uniform pushes, so a culled
+    // mesh costs one distance test per plane and nothing else - no uniform
+    // push, no draw call.
+    //
+    // WHERE THE SPHERE COMES FROM: MeshResource computed it ONCE at upload from
+    // the vertices, in model space.
+    //
+    // THE CENTRE GOES THROUGH THE FULL COMPOSED MATRIX, not the transform's raw
+    // position. With composition in place those are different: a child mesh's
+    // local position says nothing about where it actually sits. Using the local
+    // position would cull a child as if it were still at its parent's origin,
+    // so children of a moving parent would pop in and out.
+    //
+    // THE RADIUS IS SCALED BY THE LARGEST AXIS: a sphere stays a sphere under
+    // rotation, but scale stretches it into an ellipsoid. The largest of the
+    // three scale factors keeps the sphere big enough to enclose that ellipsoid;
+    // a smaller choice would make a stretched mesh vanish while still on screen.
+    //
+    // WHY NO CAMERA MEANS NO CULLING: ctx->frustum is null when no camera is in
+    // play. "No camera" must not mean "nothing is visible", so the test is
+    // skipped rather than failing closed.
+    if (ctx->frustum != nullptr && resource->boundsRadius() > 0.0f) {
+        const Vec3& local = resource->boundsCentre();
+        float radius = resource->boundsRadius();
+
+        // Model-space centre -> world space, through the composed matrix.
+        Vec3 centre(
+            model.m[0]*local.x + model.m[4]*local.y + model.m[8]*local.z  + model.m[12],
+            model.m[1]*local.x + model.m[5]*local.y + model.m[9]*local.z  + model.m[13],
+            model.m[2]*local.x + model.m[6]*local.y + model.m[10]*local.z + model.m[14]);
+
+        // The scale along each axis is the length of that basis column.
+        auto colLen = [&](int col) {
+            float x = model.m[col*4+0], y = model.m[col*4+1], z = model.m[col*4+2];
+            return std::sqrt(x*x + y*y + z*z);
+        };
+        float maxScale = std::fmax(std::fmax(colLen(0), colLen(1)), colLen(2));
+        if (maxScale < 1e-6f) maxScale = 1.0f;   // degenerate: do not vanish
+        radius *= maxScale;
+
+        if (!ctx->frustum->intersectsSphere(centre, radius)) {
+            return;   // entirely off-screen: no uniforms, no draw
+        }
     }
 
     Mat4 mvp = (*ctx->viewProjection) * model;
 
+    // THE PASS IS THE DRAWING CONTEXT NOW.
+    //
+    // Every operation below - pipeline, uniforms, buffers, the draw - goes
+    // through this object. It is the seam's render pass, which wraps whatever the
+    // backend opened.
+    Prime::GPU::Pass* pass = ctx->gpuPass;
+    if (pass == nullptr) return;
+
     // Push as raw floats. Mat4 is column-major, exactly 16 floats, and the
     // Slang ConstantBuffer expects the same bytes - no conversion needed.
-    shader.pushMatrix(ctx->commandBuffer, mvp.m);
+    // BOTH matrices: mvp places the vertex on screen, model puts it in the
+    // world so lighting measures a real distance to the light.
+    //
+    // ONE PUSH OF 32 FLOATS, not two. Slot 0 on the vertex stage is a single
+    // uniform buffer holding {mvp, model}; pushing it as two separate calls
+    // would fill slot 0 twice and the second would overwrite the first.
+    float matrices[32];
+    for (int i = 0; i < 16; ++i) { matrices[i] = mvp.m[i]; matrices[16 + i] = model.m[i]; }
+    pass->pushUniform(Prime::GPU::ShaderStage::Vertex, 0, matrices, sizeof(matrices));
 
     // Record the draw INTO the pass the window opened. There is no "make
-    // current" step: the command buffer already knows its context.
-    SDL_BindGPUGraphicsPipeline(ctx->renderPass, shader.handle());
+    // current" step: the pass already knows its targets.
+    //
+    // The pipeline differs per pass. A depth-only pipeline has no colour target,
+    // so binding it into the COLOUR pass would fail; binding the colour pipeline
+    // into the depth pass would fail for the same reason in reverse. Both write
+    // the same depth values from the same mvp, which is why the geometry lines
+    // up exactly between the passes.
+    pass->setPipeline(inPrepass ? depthShader.handle() : shader.handle());
 
-    // TWO buffers now: vertices and indices.
-    SDL_GPUBufferBinding vertexBinding = {};
-    vertexBinding.buffer = resource->buffer();
-    vertexBinding.offset = 0;
-    SDL_BindGPUVertexBuffers(ctx->renderPass, 0, &vertexBinding, 1);
+    // Push the light AFTER the pipeline bind and BEFORE the draw.
+    //
+    // The depth pass does not need it - its fragment shader writes nothing, so
+    // lighting would be wasted work. Pushing it there would also be harmless,
+    // but skipping it keeps the prepass as cheap as it is meant to be.
+    if (!inPrepass) {
+        LightBlock block = {};
 
-    SDL_GPUBufferBinding indexBinding = {};
-    indexBinding.buffer = resource->indexBuffer();
-    indexBinding.offset = 0;
-    SDL_BindGPUIndexBuffer(ctx->renderPass, &indexBinding, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+        // The segment. With only `position` today the two endpoints are EQUAL,
+        // which is the degenerate case: a point light. That is not a
+        // placeholder - it is the verified behaviour of the segment model, so
+        // when PolyLight3D adds a real end position this code does not change.
+        Vec3 p        = Vec3(0.0f, 2.0f, 0.0f);   // no light: park it out of the way
+        Vec3 endPoint = p;                        // collapsed: a point light
+        float power   = 0.0f;
+        float ambient = 0.15f;
+        Vec3  colour  = Vec3(1.0f, 1.0f, 1.0f);
+        float enabled = 0.0f;
+
+        if (light != nullptr) {
+            // THE LIGHT'S COMPOSED WORLD POSITION, not its raw local position.
+            //
+            // Now that every node owns a Transform3D and composes with its
+            // ancestors, a light's local position says nothing about where it
+            // actually is. A light parented under a moving node must light the
+            // scene from where the node put it, in world space.
+            //
+            // The same matrix the mesh itself uses (ctx->parentWorld) applies to
+            // the light, because the light lives in the same subtree.
+            Mat4 lightWorld = light->worldMatrix(ctx->parentWorld);
+
+            // The translation column IS the world position of the light's origin.
+            // (A composed matrix already contains everything its parts contain,
+            // so there is no second multiply here - that mistake was made once
+            // already in a debug trace.)
+            p = Vec3(lightWorld.m[12], lightWorld.m[13], lightWorld.m[14]);
+
+            // ---- THE SECOND ENDPOINT, IN WORLD SPACE ----
+            //
+            // endPosition is a LOCAL offset, so it must go through the light's
+            // transform exactly like the origin does. The translation column is
+            // NOT enough here: an offset has to be ROTATED and SCALED by the
+            // light's orientation, not just moved.
+            //
+            // Why local: if the end were stored as a world point, a light parented
+            // under a moving node would have its start move while its end stayed
+            // behind, so the segment would stretch and swing. As a local offset
+            // both endpoints transform together and the whole segment follows the
+            // node.
+            Vec3 endLocal = light->getEndPosition();
+            Vec3 endWorld(
+                lightWorld.m[0]*endLocal.x + lightWorld.m[4]*endLocal.y + lightWorld.m[8]*endLocal.z  + lightWorld.m[12],
+                lightWorld.m[1]*endLocal.x + lightWorld.m[5]*endLocal.y + lightWorld.m[9]*endLocal.z  + lightWorld.m[13],
+                lightWorld.m[2]*endLocal.x + lightWorld.m[6]*endLocal.y + lightWorld.m[10]*endLocal.z + lightWorld.m[14]);
+            endPoint = endWorld;
+
+            power   = light->getPower();
+            ambient = light->getAmbient();
+            colour  = light->getColour();
+            enabled = light->isEnabled() ? 1.0f : 0.0f;
+        }
+
+        // start.xyz = position, start.w = power
+        block.start[0] = p.x; block.start[1] = p.y; block.start[2] = p.z;
+        block.start[3] = power;
+
+        // end.xyz = the OTHER end of the segment, in WORLD space. end.w = ambient.
+        //
+        // This used to be a copy of start, which collapsed the segment to a point
+        // and made every light a point light. Now it carries the real endpoint, so
+        // the SAME shader code lights a line with no shader change at all - the
+        // segment maths was already there, verified numerically before it was
+        // written.
+        block.end[0] = endPoint.x; block.end[1] = endPoint.y; block.end[2] = endPoint.z;
+        block.end[3] = ambient;
+
+        // colour.rgb = tint, colour.w = enabled
+        block.colour[0] = colour.x; block.colour[1] = colour.y; block.colour[2] = colour.z;
+        block.colour[3] = enabled;
+
+        // FRAGMENT stage, slot 0. The fragment shader is the one that reads
+        // LightParams for shading - the vertex shader reads the matrices.
+        pass->pushUniform(Prime::GPU::ShaderStage::Fragment, 0, &block, sizeof(block));
+    }
+
+    // TWO buffers now: vertices and indices, bound through the PASS obtained
+    // above. Everything a draw needs - pipeline, buffers, uniforms, the draw
+    // itself - goes through it, so a Mesh never learns which backend is
+    // recording.
+    pass->setVertexBuffer(resource->buffer());
+    pass->setIndexBuffer(resource->indexBuffer());
 
     // Indexed draw: the GPU reads each index and fetches that vertex. This is
     // what lets a cube store 24 vertices instead of 36.
-    SDL_DrawGPUIndexedPrimitives(ctx->renderPass,
-                                 resource->indexCount(),   // how many indices
-                                 1,                        // one instance
-                                 0,                        // first index
-                                 0,                        // vertex offset
-                                 0);                       // first instance
+    pass->drawIndexed(resource->indexCount(), resource->vertexCount());
 }
 
-bool Mesh::ready() const {
+bool Mesh::hasGeometry() const {
     return shader.valid() && resource != nullptr && resource->ready();
-}
-
-void Mesh::setPosition(const Vec3& p) {
-    if (Transform3D* t = transform()) t->position = p;
-}
-
-void Mesh::setRotation(const Vec3& radians) {
-    if (Transform3D* t = transform()) t->rotation = radians;
-}
-
-void Mesh::setScale(const Vec3& scale) {
-    if (Transform3D* t = transform()) t->scaleFactor = scale;
 }
 
 void Mesh::setSpin(const Vec3& radiansPerSecond) {
     spinSpeed = radiansPerSecond;
 }
 
-Vec3 Mesh::getRotation() const {
-    if (Transform3D* t = transform()) return t->rotation;
-    return Vec3(0.0f, 0.0f, 0.0f);
-}
-
-Vec3 Mesh::getPosition() const {
-    if (Transform3D* t = transform()) return t->position;
-    return Vec3(0.0f, 0.0f, 0.0f);
-}
-
 // Resolve the transform component. The handle may be invalid or its slot may
 // have been released (transform detached/deleted), in which case resolve()
 // returns nullptr - which is why a Handle is used instead of a raw pointer.
-Transform3D* Mesh::transform() const {
-    return static_cast<Transform3D*>(handleTable().resolve(transformHandle));
-}
-
 void Mesh::OnReady() {
-    // Build this mesh's components.
+    // THE BASE CLASS OWNS THE TRANSFORM NOW.
     //
-    // A Transform3D is a CHILD node, not a base class - the mesh HAS a transform
-    // rather than BEING one. That is what makes it possible later to give a
-    // mesh a transform that a parent's transform composes with.
+    // VisualInstance3D::OnReady() creates this node's Transform3D component. It
+    // used to be created here, which meant a Light3D (which does not derive from
+    // Mesh) had no transform at all and could not be moved by anything.
     //
-    // RequestCreate does the whole job: it spawns the class, records its type
-    // name (so binding can find its fields), and attaches it - here, under this
-    // mesh. One call, no separate attach step to forget.
-    transformHandle = RequestCreate("Transform3D", "Mesh component", getHandle());
+    // Calling the base FIRST is required: everything below that reads the
+    // transform would otherwise see nothing. A subclass that overrides OnReady()
+    // and forgets this call gets a node with no transform, and setPosition()
+    // silently does nothing - which was a real bug once already.
+    VisualInstance3D::OnReady();
 
-    if (!transformHandle.valid()) {
-        Prime::log("Mesh", getHandle().describe().c_str(), "Failed to create Transform3D component");
-    }
+    // Nothing else to build yet. A mesh's geometry is loaded explicitly with
+    // load(), because construction cannot touch the GPU.
 }

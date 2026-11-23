@@ -5,6 +5,7 @@
 #include "../Log/Engine.hpp"
 
 #include <cstring>
+#include <cmath>
 
 namespace Prime {
 
@@ -13,21 +14,25 @@ namespace Prime {
         //
         // ORDER MATTERS AT SHUTDOWN. These buffers must be released while the
         // device is still alive, so shutdown is: resourceCache().clear() FIRST,
-        // then SDL_DestroyGPUDevice. Releasing after the device is gone is a
+        // then destroyDevice. Releasing after the device is gone is a
         // use-after-free.
+        //
+        // THROUGH THE SEAM: one call per buffer, and the seam forwards to
+        // whatever backend is live. No SDL_ReleaseGPUBuffer here any more, which
+        // is what lets this file compile against Dawn.
         if (releaseDevice != nullptr) {
             if (gpuIndexBuffer != nullptr) {
-                SDL_ReleaseGPUBuffer(releaseDevice, gpuIndexBuffer);
+                GPU::destroyBuffer(releaseDevice, gpuIndexBuffer);
                 gpuIndexBuffer = nullptr;
             }
             if (gpuBuffer != nullptr) {
-                SDL_ReleaseGPUBuffer(releaseDevice, gpuBuffer);
+                GPU::destroyBuffer(releaseDevice, gpuBuffer);
                 gpuBuffer = nullptr;
             }
         }
     }
 
-    bool MeshResource::upload(SDL_GPUDevice* device, MeshData&& newData,
+    bool MeshResource::upload(GPU::Device* device, MeshData&& newData,
                               const FileSystem::Path& sourcePathIn) {
         if (device == nullptr) return false;
         if (newData.empty())  return false;
@@ -36,157 +41,80 @@ namespace Prime {
         sourcePath = sourcePathIn;
         releaseDevice = device;
 
-        // STEP 1: create the GPU vertex buffer, sized to the real geometry.
+        // ---- COMPUTE THE BOUNDING SPHERE, ONCE ----
         //
-        // Unlike the old hardcoded triangle, this is sized from the data - so
-        // the same code uploads a 3-vertex triangle or a 100k-triangle model.
-        SDL_GPUBufferCreateInfo bufferInfo = {};
-        bufferInfo.usage = SDL_GPU_BUFFERUSAGE_VERTEX;
-        bufferInfo.size  = (Uint32)(data.vertices.size() * sizeof(Vertex));
+        // The centre is the midpoint of the axis-aligned box around the
+        // vertices, and the radius is the distance from that centre to the
+        // FARTHEST vertex. Using the AABB centre rather than the average vertex
+        // position matters: an average would be pulled toward wherever the
+        // triangles are dense, giving a tighter-but-wrong sphere that could clip
+        // real geometry.
+        {
+            Vec3 lo = data.vertices[0].position;
+            Vec3 hi = lo;
+            for (const Vertex& v : data.vertices) {
+                if (v.position.x < lo.x) lo.x = v.position.x;
+                if (v.position.y < lo.y) lo.y = v.position.y;
+                if (v.position.z < lo.z) lo.z = v.position.z;
+                if (v.position.x > hi.x) hi.x = v.position.x;
+                if (v.position.y > hi.y) hi.y = v.position.y;
+                if (v.position.z > hi.z) hi.z = v.position.z;
+            }
+            boundCentre = (lo + hi) * 0.5f;
 
-        gpuBuffer = SDL_CreateGPUBuffer(device, &bufferInfo);
+            float maxSq = 0.0f;
+            for (const Vertex& v : data.vertices) {
+                float dSq = (v.position - boundCentre).dot(v.position - boundCentre);
+                if (dSq > maxSq) maxSq = dSq;
+            }
+            boundRadius = std::sqrt(maxSq);
+        }
+
+        // STEP 1: create the GPU vertex buffer, through the seam.
+        //
+        // WHAT USED TO BE HERE: roughly 120 lines of SDL_GPU dance - create the
+        // buffer, create a transfer buffer, map it, memcpy, unmap, acquire a
+        // command buffer, begin a copy pass, upload, end the pass, submit,
+        // release the transfer buffer... TWICE, once for vertices and once for
+        // indices.
+        //
+        // WHAT IS HERE NOW: two calls. The staging dance still happens, inside
+        // the SDL backend, because SDL_GPU genuinely requires it. Dawn does not -
+        // it has queue.writeBuffer - and that backend will simply not do it.
+        // The seam's signature takes plain bytes and says nothing about staging,
+        // which is exactly what lets the two backends differ.
+        gpuBuffer = GPU::createBuffer(device, GPU::BufferUsage::Vertex,
+                                      data.vertices.data(),
+                                      (uint32_t)(data.vertices.size() * sizeof(Vertex)));
         if (gpuBuffer == nullptr) {
             Prime::log("MeshResource", sourcePath.str().c_str(),
-                "Vertex Buffer Failed: %s", SDL_GetError());
+                "Vertex Buffer Failed");
             return false;
         }
 
-        // STEP 2: stage the data in a CPU-visible transfer buffer.
+        // STEP 2: the index buffer. Same call, different usage.
         //
-        // SDL_GPU cannot write to a GPU buffer directly - data goes through a
-        // transfer buffer and a copy pass, which is the explicit equivalent of
-        // glBufferData.
-        SDL_GPUTransferBufferCreateInfo transferInfo = {};
-        transferInfo.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
-        transferInfo.size  = bufferInfo.size;
-
-        SDL_GPUTransferBuffer* transfer = SDL_CreateGPUTransferBuffer(device, &transferInfo);
-        if (transfer == nullptr) {
-            Prime::log("MeshResource", sourcePath.str().c_str(),
-                "Transfer Buffer Failed: %s", SDL_GetError());
-            SDL_ReleaseGPUBuffer(device, gpuBuffer);
-            gpuBuffer = nullptr;
-            return false;
-        }
-
-        void* mapped = SDL_MapGPUTransferBuffer(device, transfer, false);
-        if (mapped == nullptr) {
-            Prime::log("MeshResource", sourcePath.str().c_str(),
-                "Map Transfer Buffer Failed: %s", SDL_GetError());
-            SDL_ReleaseGPUTransferBuffer(device, transfer);
-            SDL_ReleaseGPUBuffer(device, gpuBuffer);
-            gpuBuffer = nullptr;
-            return false;
-        }
-        std::memcpy(mapped, data.vertices.data(), bufferInfo.size);
-        SDL_UnmapGPUTransferBuffer(device, transfer);
-
-        // STEP 3: record the upload and submit it once.
-        //
-        // A one-off upload does not belong in the per-frame command buffer, so
-        // it gets its own - exactly as the old Mesh constructor did.
-        SDL_GPUCommandBuffer* uploadCmd = SDL_AcquireGPUCommandBuffer(device);
-        if (uploadCmd == nullptr) {
-            Prime::log("MeshResource", sourcePath.str().c_str(),
-                "Acquire Upload Command Buffer Failed: %s", SDL_GetError());
-            SDL_ReleaseGPUTransferBuffer(device, transfer);
-            SDL_ReleaseGPUBuffer(device, gpuBuffer);
-            gpuBuffer = nullptr;
-            return false;
-        }
-
-        SDL_GPUCopyPass* copyPass = SDL_BeginGPUCopyPass(uploadCmd);
-        SDL_GPUTransferBufferLocation source = {};
-        source.transfer_buffer = transfer;
-        source.offset = 0;
-
-        SDL_GPUBufferRegion destination = {};
-        destination.buffer = gpuBuffer;
-        destination.offset = 0;
-        destination.size   = bufferInfo.size;
-
-        SDL_UploadToGPUBuffer(copyPass, &source, &destination, true);
-        SDL_EndGPUCopyPass(copyPass);
-        SDL_SubmitGPUCommandBuffer(uploadCmd);
-        SDL_ReleaseGPUTransferBuffer(device, transfer);
-
-        // STEP 4: the index buffer, same transfer-buffer dance.
-        //
-        // Indices are 32-bit (uint32_t), so the byte size is count * 4.
-        SDL_GPUBufferCreateInfo indexInfo = {};
-        indexInfo.usage = SDL_GPU_BUFFERUSAGE_INDEX;
-        indexInfo.size  = (Uint32)(data.indices.size() * sizeof(uint32_t));
-
-        gpuIndexBuffer = SDL_CreateGPUBuffer(device, &indexInfo);
+        // WHY A SEPARATE INDEX BUFFER: vertices alone cannot express shared
+        // corners. A cube has 8 corners but 12 triangles; without indices you
+        // would store 36 vertices instead of 8. Indices let the GPU reuse them -
+        // less VRAM and better cache behaviour.
+        gpuIndexBuffer = GPU::createBuffer(device, GPU::BufferUsage::Index,
+                                           data.indices.data(),
+                                           (uint32_t)(data.indices.size() * sizeof(uint32_t)));
         if (gpuIndexBuffer == nullptr) {
             Prime::log("MeshResource", sourcePath.str().c_str(),
-                "Index Buffer Failed: %s", SDL_GetError());
-            SDL_ReleaseGPUBuffer(device, gpuBuffer);
+                "Index Buffer Failed");
+            GPU::destroyBuffer(device, gpuBuffer);
             gpuBuffer = nullptr;
             return false;
         }
-
-        SDL_GPUTransferBufferCreateInfo indexTransferInfo = {};
-        indexTransferInfo.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
-        indexTransferInfo.size  = indexInfo.size;
-
-        SDL_GPUTransferBuffer* indexTransfer =
-            SDL_CreateGPUTransferBuffer(device, &indexTransferInfo);
-        if (indexTransfer == nullptr) {
-            Prime::log("MeshResource", sourcePath.str().c_str(),
-                "Index Transfer Buffer Failed: %s", SDL_GetError());
-            SDL_ReleaseGPUBuffer(device, gpuIndexBuffer);
-            gpuIndexBuffer = nullptr;
-            SDL_ReleaseGPUBuffer(device, gpuBuffer);
-            gpuBuffer = nullptr;
-            return false;
-        }
-
-        void* indexMapped = SDL_MapGPUTransferBuffer(device, indexTransfer, false);
-        if (indexMapped == nullptr) {
-            Prime::log("MeshResource", sourcePath.str().c_str(),
-                "Map Index Transfer Buffer Failed: %s", SDL_GetError());
-            SDL_ReleaseGPUTransferBuffer(device, indexTransfer);
-            SDL_ReleaseGPUBuffer(device, gpuIndexBuffer);
-            gpuIndexBuffer = nullptr;
-            SDL_ReleaseGPUBuffer(device, gpuBuffer);
-            gpuBuffer = nullptr;
-            return false;
-        }
-        std::memcpy(indexMapped, data.indices.data(), indexInfo.size);
-        SDL_UnmapGPUTransferBuffer(device, indexTransfer);
-
-        SDL_GPUCommandBuffer* indexCmd = SDL_AcquireGPUCommandBuffer(device);
-        if (indexCmd == nullptr) {
-            Prime::log("MeshResource", sourcePath.str().c_str(),
-                "Acquire Index Upload Command Buffer Failed: %s", SDL_GetError());
-            SDL_ReleaseGPUTransferBuffer(device, indexTransfer);
-            SDL_ReleaseGPUBuffer(device, gpuIndexBuffer);
-            gpuIndexBuffer = nullptr;
-            SDL_ReleaseGPUBuffer(device, gpuBuffer);
-            gpuBuffer = nullptr;
-            return false;
-        }
-
-        SDL_GPUCopyPass* indexCopyPass = SDL_BeginGPUCopyPass(indexCmd);
-        SDL_GPUTransferBufferLocation indexSource = {};
-        indexSource.transfer_buffer = indexTransfer;
-        indexSource.offset = 0;
-
-        SDL_GPUBufferRegion indexDestination = {};
-        indexDestination.buffer = gpuIndexBuffer;
-        indexDestination.offset = 0;
-        indexDestination.size   = indexInfo.size;
-
-        SDL_UploadToGPUBuffer(indexCopyPass, &indexSource, &indexDestination, true);
-        SDL_EndGPUCopyPass(indexCopyPass);
-        SDL_SubmitGPUCommandBuffer(indexCmd);
-        SDL_ReleaseGPUTransferBuffer(device, indexTransfer);
 
         Prime::log("MeshResource", sourcePath.str().c_str(),
             "Uploaded %zu verts (%u KB) + %zu indices (%u KB), %zu tris",
-            data.vertices.size(), (unsigned)(bufferInfo.size / 1024),
-            data.indices.size(), (unsigned)(indexInfo.size / 1024),
+            data.vertices.size(),
+            (unsigned)((data.vertices.size() * sizeof(Vertex)) / 1024),
+            data.indices.size(),
+            (unsigned)((data.indices.size() * sizeof(uint32_t)) / 1024),
             data.triangleCount());
 
         return true;
@@ -196,7 +124,7 @@ namespace Prime {
     // ResourceCache
     // -----------------------------------------------------------------------
 
-    std::shared_ptr<MeshResource> ResourceCache::getMesh(SDL_GPUDevice* device,
+    std::shared_ptr<MeshResource> ResourceCache::getMesh(GPU::Device* device,
                                                          const FileSystem::Path& path) {
         // NORMALISE FIRST. "assets/./crate.obj" and "assets/crate.obj" are the
         // same file, so they must be the same cache entry - otherwise the same

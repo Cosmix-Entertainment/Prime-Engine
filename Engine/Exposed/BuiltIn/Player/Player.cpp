@@ -77,6 +77,21 @@ Transform3D* Player::transform() const {
     return static_cast<Transform3D*>(handleTable().resolve(transformHandle));
 }
 
+void Player::setYaw(float radians) {
+    yaw = radians;
+    updateCamera();
+}
+
+void Player::setPitch(float radians) {
+    // Same clamp as the mouse path. Without it, a caller could point the camera
+    // straight up, `forward` would become parallel to `up`, lookAt's cross
+    // product would degenerate, and the view matrix would fill with NaN.
+    if (radians >  kMaxPitch) radians =  kMaxPitch;
+    if (radians < -kMaxPitch) radians = -kMaxPitch;
+    pitch = radians;
+    updateCamera();
+}
+
 void Player::updateCamera() {
     Camera* cam = camera();
     Transform3D* t = transform();

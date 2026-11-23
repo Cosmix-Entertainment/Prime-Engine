@@ -13,6 +13,10 @@ include file "Exposed/Exposed.cpp"
 include file "Registry/Registry.cpp"
 include file "Registry/Reflection.cpp"
 
+# Math: the frustum needs a .cpp because plane extraction is real work, not
+# something to inline into every translation unit that includes the header.
+include file "Math/Frustum.cpp"
+
 # Runtime: the tree, the frame loop, events, and binding.
 include file "Runtime/Events/Events.cpp"
 include file "Runtime/Binding/Binding.cpp"

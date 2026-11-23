@@ -4,7 +4,9 @@
 #include "../OS/FileSystem/filesystem.hpp"
 #include "MeshData.hpp"
 
-#include <SDL3/SDL.h>
+// The GPU seam. This header used to include SDL3/SDL.h for SDL_GPUBuffer; now
+// it names only Prime::GPU types, so it compiles against any backend.
+#include "Rendering/GPU/GPU.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -81,13 +83,16 @@ namespace Prime {
             // Returns false when there is nothing to upload, or when the GPU
             // refuses the buffer. On failure the resource is left empty and
             // ready() returns false.
-            bool upload(SDL_GPUDevice* device, MeshData&& data, const FileSystem::Path& sourcePath);
+            // Upload through the GPU seam. The seam's Device is opaque, so this
+            // header names no backend type - which is the whole point: a header
+            // that says SDL_GPUBuffer cannot compile against Dawn.
+            bool upload(GPU::Device* device, MeshData&& data, const FileSystem::Path& sourcePath);
 
             // True when this resource holds geometry and a live GPU buffer.
             bool ready() const { return gpuBuffer != nullptr && !data.empty(); }
 
             // The GPU vertex buffer. nullptr when not uploaded.
-            SDL_GPUBuffer* buffer() const { return gpuBuffer; }
+            GPU::Buffer* buffer() const { return gpuBuffer; }
 
             // The GPU index buffer. nullptr when not uploaded.
             //
@@ -95,7 +100,7 @@ namespace Prime {
             // corners. A cube has 8 corners but 12 triangles; without indices
             // you would store 36 vertices instead of 8. Indices let the GPU
             // reuse them - less VRAM and better cache behaviour.
-            SDL_GPUBuffer* indexBuffer() const { return gpuIndexBuffer; }
+            GPU::Buffer* indexBuffer() const { return gpuIndexBuffer; }
 
             // How many indices to draw. 0 when not uploaded.
             uint32_t indexCount() const { return (uint32_t)data.indices.size(); }
@@ -109,20 +114,47 @@ namespace Prime {
             // Which file this came from. Identity for the cache.
             const FileSystem::Path& path() const { return sourcePath; }
 
+            // ---- BOUNDING SPHERE, for culling ----
+            //
+            // WHY A SPHERE AND NOT A BOX: a sphere is ONE centre and ONE radius,
+            // so a visibility test is a single distance comparison. A box would
+            // need six planes or eight corners, and the sphere is never
+            // SMALLER than the geometry, so a sphere test can only ever cull
+            // something that is genuinely off-screen. The cost is false
+            // positives near the screen edge (a sphere poking into view when the
+            // geometry does not), which is the safe direction to be wrong.
+            //
+            // WHY IT IS COMPUTED AT UPLOAD AND NOT PER FRAME: it depends only on
+            // the vertices, which never change after loading. Computing it once
+            // here costs one pass over the data; computing it per frame would
+            // cost that same pass every frame for no reason.
+            //
+            // WHY MODEL SPACE: this is the geometry's own extent, unrotated and
+            // unscaled. The caller applies the instance's transform when testing.
+            // A sphere is rotation-invariant, so only translation and the largest
+            // scale factor matter - which is why a radius alone is enough.
+            const Vec3& boundsCentre() const { return boundCentre; }
+            float boundsRadius() const { return boundRadius; }
+
         private:
             MeshData data;
-            SDL_GPUBuffer* gpuBuffer = nullptr;
-            SDL_GPUBuffer* gpuIndexBuffer = nullptr;
+            GPU::Buffer* gpuBuffer = nullptr;
+            GPU::Buffer* gpuIndexBuffer = nullptr;
             FileSystem::Path sourcePath;
 
             // The device this resource's buffers belong to.
             //
-            // WHY IT IS REMEMBERED: SDL_ReleaseGPUBuffer needs the device as its
+            // WHY IT IS REMEMBERED: destroying a buffer needs the device as its
             // first argument, so the destructor cannot release the buffers
             // without it. A resource cannot outlive its device in practice, but
             // storing the pointer makes the destructor self-contained instead of
             // depending on a global.
-            SDL_GPUDevice* releaseDevice = nullptr;
+            GPU::Device* releaseDevice = nullptr;
+
+            // The geometry's bounding sphere in MODEL space, computed once at
+            // upload. See boundsCentre()/boundsRadius() above for why a sphere.
+            Vec3  boundCentre = Vec3(0.0f, 0.0f, 0.0f);
+            float boundRadius = 0.0f;
     };
 
     // -----------------------------------------------------------------------
@@ -150,7 +182,7 @@ namespace Prime {
             // WHY THE PATH IS NORMALISED FIRST: "assets/./crate.obj" and
             // "assets/crate.obj" name the same file, so they must hit the same
             // entry. Without normalising, the same model would be loaded twice.
-            std::shared_ptr<MeshResource> getMesh(SDL_GPUDevice* device,
+            std::shared_ptr<MeshResource> getMesh(GPU::Device* device,
                                                   const FileSystem::Path& path);
 
             // How many resources are currently held. For diagnostics.

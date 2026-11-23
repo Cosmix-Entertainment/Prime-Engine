@@ -8,6 +8,8 @@
 
 #include "../../Platform/SDL/platform.h"
 
+#include "../../Rendering/GPU/GPU.hpp"
+
 // The startup check compares the class database with the reflection table, so
 // both headers are needed here.
 #include "../Registry/Registry.hpp"
@@ -54,6 +56,19 @@ namespace Prime {
         std::printf("]");
 
         std::printf("\n");
+
+        // FLUSH AFTER EVERY LINE.
+        //
+        // Why: stdout is LINE-buffered on a terminal, so it normally flushes at
+        // the newline anyway. But when redirected to a FILE - which is exactly
+        // what a detached run does - C switches to FULL buffering (often 4-8 KB),
+        // so the last few hundred lines sit in memory. Kill the process and they
+        // are gone: the log ends mid-line, which looks like a crash at a random
+        // point and sends you chasing a bug that does not exist.
+        //
+        // The cost is one write syscall per log line. Logging is already I/O;
+        // losing logs to diagnose a performance problem would be a bad trade.
+        std::fflush(stdout);
     }
 
 }
@@ -119,5 +134,26 @@ void Engine::EngineShutdown() {
     // Symmetric with EngineInit. Deliberately does NOT touch the object tree -
     // that is RegistryShutdown()'s job, and it must run first: a TLWindow's
     // destructor calls destroy_window(), which needs a live GPU device.
+    //
+    // ---- RELEASE THE GPU DEVICE BEFORE THE WINDOW SYSTEM ----
+    //
+    // In the Dawn path the GPU device is NOT owned by SDL: Dawn made its own
+    // Vulkan instance and its own threads. Nothing released it, so cleanup_sdl()
+    // ran SDL_Quit() - closing the X11 display - while Dawn still held a surface
+    // built from that display and its worker threads were still alive. The
+    // process then aborted at exit with "buffer overflow detected", which reads
+    // like memory corruption but is really teardown in the wrong order.
+    //
+    // The rule: a GPU device must be released BEFORE the window system it draws
+    // into. RegistryShutdown() has already destroyed the tree (and therefore the
+    // swapchain and every texture) by the time this runs, so this is the last GPU
+    // object left.
+    if (primeGPUBackend() == GPUBackend::Dawn) {
+        Prime::GPU::Device* dev = Prime::GPU::createDevice();
+        if (dev != nullptr) {
+            Prime::GPU::destroyDevice(dev);
+        }
+    }
+
     cleanup_sdl();
 }

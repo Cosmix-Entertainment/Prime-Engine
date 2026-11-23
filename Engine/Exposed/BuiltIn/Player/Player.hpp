@@ -104,6 +104,19 @@ PrimeExposed(Player, Exposed) {
         bool readKey(Handle sensor) const;
 
     public:
+        // Look direction control, for setting up a shot from code.
+        //
+        // WHY THESE EXIST: yaw and pitch are otherwise only ever changed by the
+        // mouse sensor, which means a scene cannot aim the camera without a
+        // human moving the mouse. A demo or a cutscene needs to place a view.
+        //
+        // pitch is clamped to kMaxPitch here, in one place, exactly as the mouse
+        // path does - so a caller cannot produce a degenerate look direction.
+        void setYaw(float radians);
+        void setPitch(float radians);
+        float getYaw() const { return yaw; }
+        float getPitch() const { return pitch; }
+
         Player();
         virtual ~Player();
 

@@ -68,6 +68,24 @@ STAGES = [
     ("fragment", "fs"),
 ]
 
+# The SPIR-V version slangc emits.
+#
+# WHY THIS IS PINNED AND NOT LEFT AT THE DEFAULT: slangc defaults to SPIR-V 1.5,
+# and Dawn (via spirv-tools) validates against SPV_ENV_VULKAN_1_1, which accepts
+# at most SPIR-V 1.3. A 1.5 module is rejected with the unhelpful message
+# "Produced invalid SPIRV. Please file a bug at https://crbug.com/tint." - and
+# the pipeline silently never draws.
+#
+# Verified on this machine with spirv-val:
+#   SPIR-V 1.5 -> "Invalid SPIR-V binary version 1.5 for target environment SPIR-V 1.3"
+#   SPIR-V 1.4 -> same rejection (this spirv-tools build tops out at 1.3)
+#   SPIR-V 1.3 -> passes cleanly, both stages
+#
+# SDL_GPU accepts 1.3 as well, so one version serves both backends. The spelling
+# is LOWERCASE: `-profile SPIRV_1_3` is rejected as "unknown profile", which is
+# a trap worth recording.
+SPIRV_PROFILE = "spirv_1_3"
+
 # The Vulkan target environment the SPIR-V is validated against. Vulkan 1.2 is
 # the floor here because Slang will not emit below SPIR-V 1.3.
 SPIRV_TARGET_ENV = "vulkan1.2"
@@ -128,6 +146,9 @@ def compile_one(slangc: Path, source: Path, stage: str, entry: str, out_path: Pa
         str(slangc),
         str(source),
         "-target", "spirv",
+        # Pin the SPIR-V version. See SPIRV_PROFILE above for why 1.3 and not
+        # the default 1.5, and why the spelling is lowercase.
+        "-profile", SPIRV_PROFILE,
         "-entry", entry,
         "-stage", stage,
         "-o", str(out_path),

@@ -13,6 +13,7 @@
 
 #include <chrono>
 #include <thread>
+#include <cstdlib>
 
 // Finds the first child of `root` of type T. Returns nullptr if none.
 // A small helper because dynamic_cast scanning is about to happen three times
@@ -65,6 +66,10 @@ int main() {
     // camera is no longer created here because it belongs to the player - the
     // player IS the thing that knows how to look around.
     Handle playerHandle = RequestCreate("Player", "Main (DEBUG)");
+
+    // A LIGHT, AS A NODE. Not a global "the sun": a thing in the world with a
+    // position that can be moved, animated and deleted like anything else.
+    Handle lightHandle = RequestCreate("Light3D", "Main (DEBUG)");
     app.running = true;
 
     TLWindow* window = findRootChild<TLWindow>();
@@ -110,16 +115,55 @@ int main() {
     Mesh* mesh = static_cast<Mesh*>(handleTable().resolve(meshHandle));
     Mesh* mesh2 = static_cast<Mesh*>(handleTable().resolve(mesh2Handle));
 
+    // READY THE MESHES BEFORE POSITIONING THEM.
+    //
+    // This was a real bug with a very confusing symptom. OnReady() is LAZY - it
+    // runs at the first tick(), not at construction - and it is what creates the
+    // Transform3D component. So calling setPosition() before any tick() hit
+    // `if (Transform3D* t = transform())` with a null handle and did NOTHING,
+    // silently. Both cubes therefore stayed at the origin, the model matrix was
+    // identity, and because the shader measured lighting in world space every
+    // mesh computed as if it sat at 0,0,0 - which made the light look GLUED TO
+    // EACH CUBE, with every cube getting its own private copy of it.
+    //
+    // ready() is public and idempotent: it sets has_readied and calls OnReady()
+    // once, so the later tick() skips it. A node that is about to be positioned
+    // must be readied first.
+    if (mesh != nullptr)  mesh->ready();
+    if (mesh2 != nullptr) mesh2->ready();
+
+
     // Load the same cube into both. The cache means the second load is free.
     Prime::FileSystem::Path cubePath("Assets/cube.obj");
     if (mesh != nullptr && mesh->load(cubePath)) {
-        mesh->setPosition(Vec3(-1.2f, 0.0f, 0.0f));
-        mesh->setSpin(Vec3(0.0f, 2.09f, 0.0f));
+        // Positions are chosen so the two cubes sit at DIFFERENT distances from
+        // the light. That matters: with one light in world space the two must
+        // shade differently, and the per-mesh brightness probe in the frame loop
+        // checks exactly that. If both reported the same value, lighting would
+        // still be measuring model space and each mesh would have its own
+        // private copy of the light - the bug this replaced.
+        mesh->setPosition(Vec3(-2.0f, 0.0f, 0.0f));
+        // A fast spin so the composed child position visibly orbits the parent.
+        // PRIME_FREEZE=1 stops all animation so two captures differ ONLY by the
+        // gizmo - otherwise the rotating cubes change hundreds of pixels too and
+        // the comparison is meaningless.
+        mesh->setSpin(getenv("PRIME_FREEZE") ? Vec3(0,0,0) : Vec3(0.0f, 2.09f, 0.0f));
         Prime::log("Main", nullptr, "Mesh 1 Loaded And Spinning");
     }
     if (mesh2 != nullptr && mesh2->load(cubePath)) {
-        mesh2->setPosition(Vec3(1.2f, 0.0f, 0.0f));
-        mesh2->setSpin(Vec3(0.0f, -2.09f, 0.0f));
+        // CULLING PROBE: put this cube far behind the camera. It must be
+        // reported CULLED while cube 1 (in front) is still DRAWN. If both are
+        // drawn, culling is not working; if both are culled, the test is wrong.
+        mesh2->setPosition(Vec3(2.0f, 0.0f, 0.0f));
+
+        // PRIME_LINE_TEST puts cube 2 at the FAR END of the light segment
+        // (world x ~ +6). The prediction says the point light there is 24.9x
+        // dimmer than at the segment's start, while the line light is equally
+        // bright along its whole length. So in line mode cube 2 must be MUCH
+        // brighter than in point mode - that is the measurable signature.
+        if (getenv("PRIME_LINE_TEST")) mesh2->setPosition(Vec3(6.0f, 0.0f, 0.0f));
+        if (getenv("PRIME_CULL_TEST")) mesh2->setPosition(Vec3(2.0f, 0.0f, 50.0f));
+        mesh2->setSpin(getenv("PRIME_FREEZE") ? Vec3(0,0,0) : Vec3(0.0f, -2.09f, 0.0f));
         Prime::log("Main", nullptr, "Mesh 2 Loaded And Spinning");
     }
 
@@ -132,8 +176,193 @@ int main() {
             Prime::resourceCache().size());
     }
 
-    // A window draws its children, so both meshes must be moved onto it.
-    moveRootChildTo<Mesh>(window);
+    // TEMP: allow A/B via env var for the overdraw measurement.
+    if (const char* e = getenv("PRIME_NO_PREPASS")) {
+        window->window()->depthPrepassEnabled = false;
+        Prime::log("Main", nullptr, "PREPASS OFF (env)");
+    }
+
+    // Configure the light. Above and in front of the cubes, slightly off-centre
+    // so the two cubes are lit differently - which is what proves the light's
+    // POSITION is being used rather than a constant.
+    Light3D* light = static_cast<Light3D*>(handleTable().resolve(lightHandle));
+    if (light != nullptr) {
+        // READY THE LIGHT BEFORE POSITIONING IT.
+        //
+        // Exactly the same trap the meshes hit: OnReady() is LAZY, and it is what
+        // creates the Transform3D component. setPosition() before it silently
+        // does nothing, because there is no transform to write to.
+        //
+        // This is the THIRD time this bug has appeared (meshes, then the light
+        // again once its position moved into the transform). The pattern is worth
+        // remembering: a node that is about to be positioned must be readied
+        // first.
+        light->ready();
+        // A/B test: read position/power from the environment so the SAME binary
+        // can prove the light's numbers actually reach the shader.
+        float lx = -1.0f, ly = 2.5f, lz = 1.5f, lp = 6.0f;
+        if (const char* e = getenv("PRIME_LIGHT_FAR")) { lx = 40.0f; ly = 40.0f; lz = 40.0f; lp = 1.0f; }
+        light->setPosition(Vec3(lx, ly, lz));
+
+        // ---- LINE LIGHT A/B ----
+        //
+        // PRIME_LINE_LIGHT=1 stretches the light into a segment along X, from
+        // -4 to +4 at the light's own height. That needs NO shader change: the
+        // fragment shader already finds the nearest point on a segment (a,b).
+        //
+        // WHAT TO EXPECT, computed from the shader's own maths before running:
+        // a point light at (-1, 2.5, 1.5) gives 0.2049 / 0.5123 / 0.0774 at
+        // x = -4 / 0 / +4 on a floor - a hard falloff sideways. The same light
+        // stretched into a line gives 0.6053 at ALL THREE, because the nearest
+        // point on the segment follows the fragment. An even strip of light is
+        // exactly what a line light is for.
+        if (getenv("PRIME_LINE_LIGHT")) {
+            light->setEndPosition(Vec3(8.0f, 0.0f, 0.0f));   // local offset from -4 to +4
+            Prime::log("Main", nullptr, "LINE LIGHT: segment length %.1f", light->segmentLength());
+        }
+        light->setColour(Vec3(1.0f, 0.85f, 0.6f));   // warm
+        light->setPower(lp);
+        light->setAmbient(0.10f);
+        Prime::log("Main", nullptr, "Light At (%.1f, %.1f, %.1f), Power %.1f", lx, ly, lz, lp);
+    }
+
+    // ---- REAL-PATH GIZMO SWITCH ----
+    //
+    // Set BEFORE the loop, so it applies from the first frame. Doing it inside
+    // the frame==20 probe meant a screenshot taken at 5 seconds still showed the
+    // gizmo, so an on/off comparison captured identical images - a measurement
+    // bug, not a rendering bug.
+    if (getenv("PRIME_NO_GIZMO")) {
+        window->setGizmosEnabled(false);
+        Prime::log("Main", nullptr, "gizmos DISABLED for the whole run");
+    }
+
+    // A window draws its children, so BOTH meshes must be moved onto it.
+    //
+    // The helper returns the FIRST match, so calling it twice would move the
+    // same mesh twice and leave the other at the root. This was a real bug: the
+    // second mesh stayed a root child, was drawn by the ROOT walk instead of the
+    // window's, and so never had its depth flag flipped for the prepass - it
+    // bound the colour pipeline into the depth pass and drew nothing.
+    //
+    // Moving by handle is unambiguous: each mesh is moved exactly once.
+    if (mesh != nullptr)  { auto d = mesh->detach();  if (d) window->attach(d); }
+    if (mesh2 != nullptr) { auto d = mesh2->detach(); if (d) window->attach(d); }
+
+    // The light must be in the window's subtree too, or the window's walk will
+    // never find it and every mesh will shade with "no light".
+    // ---- A LIGHT PARENTED TO A MOVING NODE ----
+    //
+    // This is what the unification buys, and it was IMPOSSIBLE before: a light
+    // used to carry its own `position` field with no transform, so it could not
+    // follow anything. Now it owns a Transform3D like every other visual node,
+    // so parenting it under a spinning mesh makes it orbit with that mesh.
+    //
+    // PRIME_LIGHT_PARENTED=1 puts the light under mesh1 (which spins). The
+    // light's LOCAL position stays fixed; its WORLD position sweeps a circle.
+    if (light != nullptr) {
+        if (getenv("PRIME_LIGHT_PARENTED") && mesh != nullptr) {
+            auto d = light->detach();
+            if (d) mesh->attach(d);
+            // OFFSET OFF THE Y AXIS, deliberately.
+            //
+            // (0,3,0) sits ON mesh1's rotation axis, so spinning the mesh leaves
+            // it exactly where it was - correct maths, useless test. A point on
+            // the axis of rotation does not move. Offsetting it in X puts it on
+            // a circle of radius 2 that the spin carries around.
+            light->setPosition(Vec3(2.0f, 3.0f, 0.0f));   // local, off-axis
+            Prime::log("Main", nullptr,
+                "PARENTED: light is a child of mesh1, local (2,3,0)");
+        } else {
+            auto d = light->detach(); if (d) window->attach(d);
+        }
+    }
+
+    // ---- PARENT->CHILD COMPOSITION TEST ----
+    //
+    // Attach mesh2 UNDER mesh1 instead of under the window. Then mesh2's local
+    // position is measured from mesh1, and it must follow mesh1 as it spins.
+    //
+    // mesh1 sits at (-2,0,0); mesh2's local (2,0,0) puts it at WORLD (0,0,0).
+    // That is a position neither of them occupies on its own, which is exactly
+    // what proves composition is happening rather than both being placed
+    // independently.
+    if (mesh != nullptr && mesh2 != nullptr && !getenv("PRIME_NO_COMPOSE")) {
+        auto d = mesh2->detach();
+        if (d) mesh->attach(d);
+
+        // Parent at the ORIGIN and the camera pulled back, so the child's whole
+        // orbit stays in frame. At the old framing the child swept within ~3
+        // units of the lens at its closest point and left the screen, which
+        // made the demo look broken when the maths was fine.
+        mesh->setPosition(Vec3(0.0f, 0.0f, 0.0f));
+
+        // ORBIT RADIUS 4, NOT 2.
+        //
+        // cube.obj spans -1..1 on every axis, so each cube is 2 units across and
+        // has a HALF-WIDTH of 1. An orbit radius of 2 puts the two CENTRES 2
+        // apart, which is exactly 1 + 1 - so the cubes TOUCH at every point of
+        // the orbit and read as one merged blob rather than two objects circling
+        // each other. The maths was correct; the radius was simply too small for
+        // the geometry.
+        //
+        // Radius 4 leaves a 2-unit gap between their surfaces at all times.
+        mesh2->setPosition(Vec3(4.0f, 0.0f, 0.0f));   // local, relative to mesh1
+
+        // ---- THE CAMERA IS THE REASON IT DID NOT LOOK LIKE AN ORBIT ----
+        //
+        // The child genuinely circles the parent in the XZ plane. But the player
+        // camera sits at EYE HEIGHT (2.6 units up) looking almost level, so that
+        // circle is seen EDGE-ON and projects to a nearly straight horizontal
+        // line. Measured: at eye (0, 2.6, 12) the orbit covers 1.162 across the
+        // screen but only 0.266 vertically - a flat line, not a circle.
+        //
+        // Raised to (0, 10, 12) the same circle covers 0.887 x 0.591 and reads
+        // as a proper ellipse. Nothing about the composition maths changes; only
+        // the viewpoint does.
+        //
+        // Set on the CAMERA directly rather than through Player, because Player
+        // recomputes eye and target from its own transform and yaw/pitch every
+        // frame - so a camera set here would be overwritten.
+        // Set the PLAYER'S TRANSFORM, not the camera directly.
+        //
+        // Player::update() calls updateCamera() every frame, which rebuilds the
+        // camera's eye and target from this transform plus yaw/pitch. So a
+        // camera set here would be overwritten on the very next frame. The
+        // transform is the thing updateCamera() actually reads.
+        //
+        // Eye = transform.position + (0, 1.6, 0), so 8.4 here gives eye height
+        // 10.0 - looking down at the orbit from above instead of along it.
+        // Aim the camera DOWN at the orbit.
+        //
+        // Feet at (0, 8.4, 12) puts the eye at (0, 10, 12). From there the
+        // direction to the origin is (0, -0.640, -0.768), which works out to
+        // yaw 0 and pitch -0.6947 rad (-39.8 deg). Verified by reconstructing
+        // the forward vector from those angles and comparing to the target
+        // direction - it matches exactly.
+        //
+        // Without the pitch the camera looks straight down -Z at the horizon and
+        // the cubes are not in frame at all (PIXELS 0).
+        // Feet at (0, 12.4, 14) puts the eye at (0, 14, 14). From there the
+        // direction to the origin is (0, -14, -14) normalised, i.e. 45 degrees
+        // down - so pitch is -PI/4.
+        //
+        // WHY THIS HEIGHT: the orbit is a circle in the XZ plane. Seen from a
+        // camera level with that plane it projects to a FLAT LINE (measured:
+        // 1.162 wide, 0.266 tall - it looked like the cube sliding sideways).
+        // Seen from 45 degrees above it projects to a near-circle (0.707 wide,
+        // 0.505 tall, ratio 0.71). The maths was never wrong; the viewpoint was.
+        if (player != nullptr) {
+            if (Transform3D* pt = player->transform()) {
+                pt->position = Vec3(0.0f, 12.4f, 14.0f);
+            }
+            player->setPitch(-0.7853982f);   // -PI/4, a 45 degree look-down
+        }
+        Prime::log("Main", nullptr, "COMPOSE camera at 45 degrees above the orbit, looking at origin");
+        Prime::log("Main", nullptr,
+            "COMPOSE: mesh2 orbits mesh1 at the origin, radius 4");
+    }
+
 
     // The frame loop. SDL events are pumped inside TLWindow::update(), which
     // runs as part of Update() - so there is no separate pump here. That is a
@@ -149,12 +378,64 @@ int main() {
 
         // Read pixels back a few times, not every frame - the readback stalls
         // the GPU, and it would distort the frame rate being measured.
-        if (frame == 20 || frame == 60) {
+        if ((frame == 20 || frame == 60) && !getenv("PRIME_NO_PROBE")) {
+            // PROBE: each cube's own average brightness. If the two cubes report
+            // the SAME average, lighting is still measuring model space and each
+            // mesh has a private copy of the light. If they differ, world space
+            // is being used and one light genuinely lights both differently.
+            if (mesh != nullptr) {
+                Prime::log("Main", nullptr, "Mesh 1 mean brightness %.1f",
+                    window->debugMeanBrightnessOf(mesh));
+            }
+            if (mesh2 != nullptr) {
+                Prime::log("Main", nullptr, "Mesh 2 mean brightness %.1f",
+                    window->debugMeanBrightnessOf(mesh2));
+            }
+
+            // WHERE ON SCREEN IS EACH CUBE? This is the answer to "does it look
+            // right?" - two screen positions measured, not guessed from a
+            // screenshot. A stationary parent shows a nearly constant centre; an
+            // orbiting child shows a centre that sweeps across the screen.
+            if (mesh != nullptr) {
+                float a,b,c,d;
+                if (window->debugScreenBoundsOf(mesh, a,b,c,d)) {
+                    Prime::log("Main", nullptr, "Mesh 1 screen centre x=%+.2f y=%+.2f",
+                        (a+b)*0.5f, (c+d)*0.5f);
+                }
+            }
+
+            // ---- GIZMO A/B ----
+            //
+            // The gizmo is drawn LAST, into the colour pass, so the readback
+            // helpers - which render each node in isolation - will NOT contain
+            // it. To prove it is on screen, compare the window's OWN final
+            // framebuffer pixel count with gizmos on and off. A gizmo adds
+            // pixels that were previously background.
+            // ---- THE GIZMO PROOF ----
+            //
+            // Render the FULL frame twice, once with the gizmo and once without,
+            // and compare. The difference is exactly the pixels the gizmo
+            // occupies. Anything else (the meshes, the background) is identical
+            // between the two runs, so any difference must be the gizmo.
+            int gizmoShades = 0;
+            int withGizmo = window->debugCountFramePixels(true,  &gizmoShades);
+            int without   = window->debugCountFramePixels(false, nullptr);
+            Prime::log("Main", nullptr,
+                "GIZMO: with=%d without=%d difference=%d (distinct brightness %d)",
+                withGizmo, without, withGizmo - without, gizmoShades);
+
+            // Real-path toggle: PRIME_NO_GIZMO=1 turns the gizmo off in the
+            // ACTUAL window, so a screenshot of the presented frame can be
+            // compared with and without it. The readback above proves the
+            // pipeline draws; this proves it reaches the SCREEN.
+
+
             int drawn = window->debugCountDrawnPixels();
             int shades = window->debugCountDistinctBrightness();
             Prime::log("Main", nullptr,
                 "Frame %d: PIXELS %d, distinct brightness values %d",
                 frame, drawn, shades);
+
         }
 
         std::this_thread::sleep_for(std::chrono::milliseconds(16));
