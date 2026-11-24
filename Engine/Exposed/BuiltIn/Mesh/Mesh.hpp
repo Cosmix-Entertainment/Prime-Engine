@@ -24,6 +24,7 @@
 #include "../Light3D/Light3D.hpp"
 
 #include <memory>
+#include <vector>
 
 // ===========================================================================
 // A mesh, as a scene node.
@@ -65,16 +66,41 @@
 // THE COUPLING IS SILENT IF IT DRIFTS: the pipeline still builds, the light data
 // still arrives, and the numbers are simply shifted - a light in the wrong
 // place, or a power value used as an ambient floor. No error anywhere.
+//
+// ONE SEGMENT IS DEFINED IN Light3D.hpp, not here.
+//
+// It lives there because BOTH sides need it: the light tessellates its shape
+// into segments, and this file packs them into the GPU block. Mesh.hpp already
+// includes Light3D.hpp, so there is no circular include - and one definition
+// means the tessellation code and the packing code cannot drift apart.
+//
+// A light of ANY shape is a list of segments:
+//
+//     point light    one segment with a == b
+//     line light     one segment with a != b
+//     bezier curve   N chained segments
+//     area light     a grid of segments
+//
+// So the CPU never tells the shader "this is a curve". It tessellates on the
+// CPU and hands over segments. The shader has one piece of maths.
+//
+// The whole light block: a meta float4 followed by the segment array.
+//
+// AMBIENT IS IN THE META, NOT PER SEGMENT. With one light it could live in the
+// light; with many, summing ambient per light would multiply the floor by the
+// light count and wash the scene out. One ambient value per frame is honest.
 struct LightBlock {
-    float start[4];    // xyz = position, w = power
-    float end[4];      // xyz = segment end, w = ambient
-    float colour[4];   // rgb = colour,    w = enabled (1.0 or 0.0)
+    // x = number of valid segments, y = ambient floor, zw = unused.
+    float meta[4];
+    LightSegment segments[kMaxLightSegments];
 };
 
-// 3 members x 4 floats x 4 bytes. LightParams in the shader is three float4s,
-// so the two must agree. Verified at compile time.
-static_assert(sizeof(LightBlock) == 48,
-              "LightBlock must be three float4s to match LightParams in triangle.slang");
+// meta (4 floats) + 32 segments x 3 float4s each.
+// 16 + 32*48 = 1552 bytes. Well inside the 64 KB uniform ring.
+static_assert(sizeof(LightBlock) == 1552,
+              "LightBlock must be meta + 32 LightSegments to match LightParams in triangle.slang");
+static_assert(sizeof(LightSegment) == 48,
+              "LightSegment must be three float4s to match the shader's LightSegment");
 
 PrimeExposed(Mesh, VisualInstance3D) {
     private:
@@ -112,9 +138,19 @@ PrimeExposed(Mesh, VisualInstance3D) {
         // created without saying otherwise assumes its depth is already filled.
         bool depthAlreadyWritten = true;
 
-        // The light this mesh shades with. Set by the window each frame, before
-        // the colour pass. nullptr means no light is in the scene.
-        const Light3D* light = nullptr;
+        // EVERY light that affects this mesh, set by the window each frame
+        // before the colour pass. An empty vector means no light is in the scene,
+        // and draw() then pushes a zero-segment block so the surface is flat
+        // ambient rather than reading garbage from an unpushed uniform slot.
+        //
+        // WHY A VECTOR AND NOT ONE POINTER: a scene with two lights must light an
+        // object with both. One pointer meant the second light in the tree was
+        // simply invisible - not an error, just silently ignored.
+        //
+        // Raw pointers are safe here: the lights live in the same tree as this
+        // mesh, and the window re-collects them every frame - so none can outlive
+        // the mesh by more than the frame in progress.
+        std::vector<const Light3D*> lights;
 
 
     public:
@@ -182,14 +218,18 @@ PrimeExposed(Mesh, VisualInstance3D) {
         // an accessor. Renamed to hasGeometry().
         bool hasGeometry() const;
 
-        // Which light to shade with this frame. nullptr means "no light", and
-        // draw() then pushes a disabled light so the surface is flat ambient
-        // rather than reading garbage from an unpushed uniform slot.
+        // EVERY light that shades this mesh this frame. An empty vector means
+        // "no light", and draw() then pushes a zero-segment block so the surface
+        // is flat ambient rather than reading garbage from an unpushed slot.
         //
-        // A raw pointer is safe here: the light lives in the same tree as this
-        // mesh, and the window resolves it every frame - so it can never outlive
+        // WHY A VECTOR AND NOT ONE POINTER: with one pointer the SECOND light in
+        // the tree was silently ignored - no error, just a light that did not
+        // light anything. A scene needs all of them.
+        //
+        // Raw pointers are safe here: the lights live in the same tree as this
+        // mesh, and the window re-collects them every frame, so none can outlive
         // the mesh by more than the frame in progress.
-        void setLight(const Light3D* light);
+        void setLights(const std::vector<const Light3D*>& lights);
 
 
         // The shared geometry, or nullptr when this mesh has none.

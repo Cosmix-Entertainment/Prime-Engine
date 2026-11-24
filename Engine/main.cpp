@@ -71,6 +71,15 @@ int main() {
     // position that can be moved, animated and deleted like anything else.
     Handle lightHandle = RequestCreate("Light3D", "Main (DEBUG)");
 
+    // A SECOND LIGHT, so the multi-light path has something to prove.
+    //
+    // Before this, findLightInSubtree() returned the FIRST light it found and
+    // stopped - so a second light in the tree was silently invisible. This node
+    // is created unconditionally but only CONFIGURED when PRIME_TWO_LIGHTS is
+    // set, so a default run is unchanged (a light with power 1 at the origin
+    // would otherwise alter every existing measurement).
+    Handle light2Handle = RequestCreate("Light3D", "Main (DEBUG)");
+
     TLWindow* window = findRootChild<TLWindow>();
     if (window == nullptr) {
         Prime::log("Main", nullptr, "No Window Found");
@@ -226,10 +235,96 @@ int main() {
             light->setEndPosition(Vec3(8.0f, 0.0f, 0.0f));   // local offset from -4 to +4
             Prime::log("Main", nullptr, "LINE LIGHT: segment length %.1f", light->segmentLength());
         }
+
+        // ---- TUBE RADIUS A/B ----
+        //
+        // PRIME_LIGHT_RADIUS=<r> gives the light a thickness. A zero-width line
+        // has a singularity on its axis and is genuinely dimmer at its ends;
+        // a tube of radius r has a real surface r away from the axis and caps
+        // that soften the ends.
+        //
+        // Measured on this light before implementing: spread 1.38x at r=0,
+        // 1.24x at r=0.5, 1.10x at r=1.0.
+        if (const char* e = getenv("PRIME_LIGHT_RADIUS")) {
+            float r = (float)std::atof(e);
+            light->setRadius(r);
+            Prime::log("Main", nullptr, "RADIUS: %.2f (world units)", light->getRadius());
+        }
+
         light->setColour(Vec3(1.0f, 0.85f, 0.6f));   // warm
         light->setPower(lp);
         light->setAmbient(0.10f);
         Prime::log("Main", nullptr, "Light At (%.1f, %.1f, %.1f), Power %.1f", lx, ly, lz, lp);
+    }
+
+    // ---- THE SECOND LIGHT ----
+    //
+    // OFF BY DEFAULT, and that matters more than it looks.
+    //
+    // Light3D defaults to enabled = true and power = 1.0, so a second light left
+    // unconfigured would sit at the origin and silently brighten every existing
+    // measurement. Disabling it keeps a default run byte-identical to before,
+    // which is the only thing that makes the old numbers usable as a baseline.
+    Light3D* light2 = static_cast<Light3D*>(handleTable().resolve(light2Handle));
+    if (light2 != nullptr) {
+        // Same lazy-OnReady trap as above: without this there is no Transform3D
+        // and setPosition() would do nothing.
+        light2->ready();
+        light2->setEnabled(false);
+
+        if (getenv("PRIME_TWO_LIGHTS")) {
+            // A COOL light on the opposite side, so the two are distinguishable
+            // by colour as well as position. If the render only ever showed one
+            // light, both cubes would look warm - the hue is the second check.
+            light2->setPosition(Vec3(3.0f, 2.5f, 1.5f));
+            light2->setColour(Vec3(0.45f, 0.65f, 1.0f));   // cool blue
+            light2->setPower(6.0f);
+            light2->setAmbient(0.10f);
+            light2->setEnabled(true);
+            Prime::log("Main", nullptr, "SECOND light at (3.0, 2.5, 1.5), cool, power 6.0");
+        }
+    }
+
+    // ---- CURVED LIGHT SWITCH ----
+    //
+    // PRIME_CURVE_LIGHT=1 turns the FIRST light into a quadratic bezier: it
+    // starts at the node, a control point pulls it up and out, and it ends 8
+    // units along X.
+    //
+    // The CPU tessellates that into `subdivisions` straight segments, so the
+    // shader still only ever sees segments - there is no curve code in the
+    // shader at all. Power is divided across the pieces, so an 8-segment curve
+    // is exactly as bright as the same curve as one segment.
+    if (getenv("PRIME_CURVE_LIGHT") && light != nullptr) {
+        // PRIME_CURVE_FLAT makes the control point sit exactly ON the straight
+        // line from start to end. The "curve" is then geometrically a straight
+        // segment at every subdivision count, which isolates POWER DIVISION from
+        // SHAPE.
+        //
+        // WHY THIS MATTERS: my first attempt varied the subdivision count on a
+        // BENT curve and saw brightness fall 80.0 -> 39.0 as n grew. That is not
+        // a power bug - it is the shape converging. n=1 draws a straight CHORD,
+        // while n=32 draws the real arc, so the two are lighting different
+        // shapes. Comparing them proves nothing about the division.
+        //
+        // With a flat control point the shape is identical for every n, so any
+        // difference left is the division's fault.
+        const bool flat = getenv("PRIME_CURVE_FLAT") != nullptr;
+        light->setControlPoint(flat ? Vec3(4.0f, 0.0f, 0.0f)   // on the chord
+                                    : Vec3(4.0f, 5.0f, 0.0f)); // bent upward
+        light->setEndPosition(Vec3(8.0f, 0.0f, 0.0f));
+
+        int subdiv = 8;
+        if (const char* e = getenv("PRIME_CURVE_SUBDIV")) {
+            subdiv = std::atoi(e);
+        }
+        light->setSubdivisions(subdiv);
+
+        Prime::log("Main", nullptr,
+            "CURVE LIGHT: %d segments, arc length %.2f, %s",
+            light->getSubdivisions(), light->segmentLength(),
+            flat ? "FLAT (shape fixed, testing power division)"
+                 : "BENT (shape changes with n)");
     }
 
     // ---- REAL-PATH GIZMO SWITCH ----
@@ -282,6 +377,21 @@ int main() {
         } else {
             auto d = light->detach(); if (d) window->attach(d);
         }
+    }
+
+    // THE SECOND LIGHT MUST BE IN THE WINDOW'S SUBTREE TOO.
+    //
+    // This is the bug that made the first two-light run report IDENTICAL numbers
+    // to the baseline: the light was configured but left at the root, and
+    // collectLights() only walks the WINDOW's subtree. An unattached light is
+    // simply not in the scene as far as the renderer is concerned - no error,
+    // just a light that lights nothing.
+    //
+    // The FIRST light had the same requirement (see above); adding a second one
+    // meant remembering it again. Worth noting: every visual node has to be
+    // attached somewhere for the walk to find it.
+    if (light2 != nullptr) {
+        auto d = light2->detach(); if (d) window->attach(d);
     }
 
     // ---- PARENT->CHILD COMPOSITION TEST ----

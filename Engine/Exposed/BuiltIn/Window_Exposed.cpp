@@ -32,32 +32,35 @@ TLWindow::~TLWindow() {
     destroy_window(newWin);
 };
 
-const Light3D* TLWindow::findLightInSubtree(Exposed* node) {
-    if (node == nullptr) return nullptr;
+void TLWindow::collectLights(Exposed* node, std::vector<const Light3D*>& out) {
+    if (node == nullptr) return;
 
-    // Depth-first: the first light found wins. With one light in a scene that is
-    // unambiguous; when there are several, the renderer will need a light LIST
-    // rather than a single pointer, and that is a deliberate later step - one
-    // light proves the pipeline without committing to a data layout.
+    // EVERY light, not just the first.
+    //
+    // This used to return as soon as it found one, which meant a scene with two
+    // lights was lit by only one of them - silently. The second light was not
+    // "broken", it was invisible, which is far worse: there was nothing to see
+    // in a log.
+    //
+    // Order is depth-first, so the lights arrive in tree order. That makes the
+    // ambient floor (taken from the FIRST light) predictable.
     if (const Light3D* light = dynamic_cast<const Light3D*>(node)) {
-        return light;
+        out.push_back(light);
     }
     for (size_t i = 0; i < node->childCount(); ++i) {
-        if (const Light3D* found = findLightInSubtree(node->getChildren()[i].get())) {
-            return found;
-        }
+        collectLights(node->getChildren()[i].get(), out);
     }
-    return nullptr;
 }
 
-void TLWindow::applyLightToSubtree(Exposed* node, const Light3D* light) {
+void TLWindow::applyLightsToSubtree(Exposed* node,
+                                    const std::vector<const Light3D*>& lights) {
     if (node == nullptr) return;
 
     if (Mesh* mesh = dynamic_cast<Mesh*>(node)) {
-        mesh->setLight(light);
+        mesh->setLights(lights);
     }
     for (size_t i = 0; i < node->childCount(); ++i) {
-        applyLightToSubtree(node->getChildren()[i].get(), light);
+        applyLightsToSubtree(node->getChildren()[i].get(), lights);
     }
 }
 
@@ -229,10 +232,11 @@ void TLWindow::draw(FrameContext* ctx) {
     // 5916 pixels. Adding it back later is additive.
     if (ctx == nullptr) return;
 
-    // Resolve the light ONCE for the whole subtree, before any drawing, so a
-    // mesh never has to search for one.
-    const Light3D* light = findLightInSubtree(this);
-    applyLightToSubtree(this, light);
+    // Collect EVERY light in the subtree ONCE, before any drawing, so a mesh
+    // never has to search for one. Each mesh gets the whole list.
+    std::vector<const Light3D*> lights;
+    collectLights(this, lights);
+    applyLightsToSubtree(this, lights);
 
     // Every mesh binds its COLOUR pipeline, which writes depth as it draws - so
     // the flag says "depth is being handled by this pass", i.e. true.
@@ -405,8 +409,16 @@ void TLWindow::endFrame(FrameContext* ctx) {
         gizmoCtx.frustum        = &frustum;
     }
 
-    const Light3D* light = findLightInSubtree(this);
-    drawLightGizmo(&gizmoCtx, light);
+    // EVERY light gets a gizmo, not just the first.
+    //
+    // The old version drew one marker because there was only ever one light it
+    // could see. Now a scene can hold several, and a light with no marker is a
+    // light you cannot aim.
+    std::vector<const Light3D*> lights;
+    collectLights(this, lights);
+    for (const Light3D* light : lights) {
+        drawLightGizmo(&gizmoCtx, light);
+    }
 
     // ---- THE PLATFORM CLOSES THE PASS ----
     //
@@ -455,12 +467,15 @@ bool TLWindow::renderOffscreenDawn(Exposed* node, bool drawGizmo,
     // childFrameContext knows nothing about the seam's pass, so re-assert it.
     ctx.gpuPass = pass;
 
-    // The light must be resolved or nodes shade at the ambient floor, which
-    // would make every measurement below meaningless.
-    const Light3D* light = findLightInSubtree(this);
-    applyLightToSubtree(node != nullptr ? node : this, light);
+    // EVERY light must be resolved, or nodes shade at the ambient floor and the
+    // measurement below is meaningless.
+    std::vector<const Light3D*> lights;
+    collectLights(this, lights);
+    applyLightsToSubtree(node != nullptr ? node : this, lights);
 
-    if (drawGizmo) drawLightGizmo(&ctx, light);
+    if (drawGizmo) {
+        for (const Light3D* light : lights) drawLightGizmo(&ctx, light);
+    }
 
     if (node != nullptr) {
         setDepthAlreadyWrittenIn(node, true);
@@ -477,7 +492,9 @@ bool TLWindow::renderOffscreenDawn(Exposed* node, bool drawGizmo,
         }
     }
 
-    if (drawGizmo) drawLightGizmo(&ctx, light);
+    if (drawGizmo) {
+        for (const Light3D* light : lights) drawLightGizmo(&ctx, light);
+    }
 
     pass->end();                 // ends the pass AND submits
     Prime::GPU::releasePass(pass);

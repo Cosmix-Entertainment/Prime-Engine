@@ -182,20 +182,26 @@ PrimeExposed(TLWindow, VisualInstance3D) {
         // answers "am I in the prepass?".
         void setDepthAlreadyWrittenIn(Exposed* node, bool written);
 
-        // Find the first Light3D in this window's subtree and tell every mesh
-        // about it. Called once per frame, BEFORE the colour walk.
+        // Collect EVERY Light3D in this window's subtree, then tell every mesh
+        // about all of them. Called once per frame, BEFORE the colour walk.
         //
         // WHY THE WINDOW DOES THIS AND NOT THE MESH: a mesh must not go hunting
-        // up and down the tree for a light - that would be a search per mesh per
+        // up and down the tree for lights - that would be a search per mesh per
         // frame, and it would make the mesh depend on the tree shape. The window
-        // already walks the tree, so it resolves the light once and pushes the
-        // answer down.
-        void applyLightToSubtree(Exposed* node, const Light3D* light);
-        const Light3D* findLightInSubtree(Exposed* node);
+        // already walks the tree, so it collects the lights once and pushes the
+        // list down.
+        //
+        // WHY A VECTOR: the old version returned the FIRST light and stopped.
+        // A scene with two lights was lit by only one of them, silently - the
+        // second was not broken, it was invisible, which is worse because there
+        // is nothing to see in a log.
+        void collectLights(Exposed* node, std::vector<const Light3D*>& out);
+        void applyLightsToSubtree(Exposed* node,
+                                  const std::vector<const Light3D*>& lights);
 
-        // Draw the resolved light's gizmo into the colour pass. Called once per
-        // frame, AFTER every child has drawn, so the marker sits on top rather
-        // than being hidden behind the geometry it is lighting.
+        // Draw EVERY light's gizmo into the colour pass. Called once per frame,
+        // AFTER every child has drawn, so the markers sit on top rather than
+        // being hidden behind the geometry they light.
         void drawLightGizmo(FrameContext* ctx, const Light3D* light);
 
         // Build the gizmo pipeline on first use.

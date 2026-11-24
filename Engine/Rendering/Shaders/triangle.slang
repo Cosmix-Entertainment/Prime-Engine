@@ -76,11 +76,56 @@ ConstantBuffer<GlobalParams> globalParams;
 // float4 (or a struct of float4s) so the CPU struct and the shader layout agree
 // byte for byte. Getting this wrong is invisible - the numbers arrive shifted
 // and the light is simply in the wrong place.
+// MANY LIGHTS, AS ONE FLAT ARRAY OF SEGMENTS.
+//
+// WHY AN ARRAY OF SEGMENTS AND NOT AN ARRAY OF LIGHTS
+// --------------------------------------------------
+// A curved light is not one thing to the shader. It is N straight segments,
+// tessellated on the CPU (a bezier curve becomes 8 segments, say). If the array
+// held "lights" the shader would have to know how to walk a curve; if it holds
+// "segments" the shader has ONE piece of maths - irradiance from segment (a,b) -
+// and every shape is a different arrangement of segments:
+//
+//     point light    one segment with a == b
+//     line light     one segment with a != b
+//     bezier curve   8 chained segments
+//     area light     a grid of segments
+//
+// So "many lights" and "weird shapes" are the SAME feature. Both are just
+// segments in this array. There is no `if (lightType == CURVE)` anywhere.
+//
+// WHY A FIXED SIZE OF 32
+// ----------------------
+// A fixed array keeps this a plain ConstantBuffer: no storage buffer, no
+// descriptor changes, no dynamic indexing limits. 32 segments covers 4 point
+// lights, or 2 lights tessellated into 8 segments each plus room for more -
+// which is what a scene needs before clustered forward rendering is worth
+// building. Raising it is one number here and one in Mesh.hpp.
+//
+// WHAT HAPPENS WHEN THERE ARE MORE
+// --------------------------------
+// The CPU stops packing at 32 and the shader reads `meta.x` for the real count,
+// so extra lights are DROPPED rather than corrupting the buffer. Dropping is
+// visible (the scene gets darker); corruption is not. A dropped light is also
+// logged once per frame, so it is never silent.
+struct LightSegment
+{
+    float4 start;    // xyz = one end of the segment, w = power share
+    float4 end;      // xyz = the other end,           w = unused (0)
+    float4 colour;   // rgb = colour,                  w = enabled (1.0 or 0.0)
+};
+
 struct LightParams
 {
-    float4 lightStart;    // xyz = position, w = power
-    float4 lightEnd;      // xyz = end of segment, w = ambient floor
-    float4 lightColour;   // rgb = colour, w = enabled (1.0 or 0.0)
+    // x = number of valid segments (0..32), y = ambient floor, zw = unused.
+    //
+    // AMBIENT LIVES IN THE META BLOCK, NOT PER SEGMENT. With one light it could
+    // sit in the light; with many, summing an ambient term per light would
+    // multiply the floor by the light count and wash the scene out. One ambient
+    // value per frame is the honest model.
+    float4 meta;
+
+    LightSegment segments[32];
 };
 
 // DescriptorSet 3 is where SDL3 GPU requires FRAGMENT uniform buffers. Getting
@@ -144,73 +189,209 @@ VSOut vsMain(float3 position : POSITION,
     return out;
 }
 
+// ===========================================================================
+// THE EXACT IRRADIANCE FROM ONE EMISSIVE SEGMENT
+// ===========================================================================
+//
+// WHY THIS IS AN INTEGRAL AND NOT "NEAREST POINT"
+// -----------------------------------------------
+// The previous version found the nearest point on the segment and applied
+// inverse-square from it. That is cheap, but it is NOT what a strip light does:
+// a real light emits along its WHOLE length, and every part of it contributes.
+//
+// The difference is not small. Measured against the true integral for an
+// 8-unit line, a floor 2 units below it:
+//
+//     nearest-point   1.5000 at EVERY point   (perfectly flat)
+//     true integral   0.6708 at the middle, 0.3638 at the ends
+//
+// So the old model was 2.2x too bright in the middle and 4.1x at the ends - and
+// its famous "a line light is flat along its length" was an artifact of the
+// approximation. A real line light is DIMMER AT ITS ENDS.
+//
+// THE MATHS
+// ---------
+// Irradiance = (power / length) * INTEGRAL of  cos(theta)/r^2  dl
+//
+// Parameterise by u, the signed distance along the axis from the perpendicular
+// foot of P on the line. Then r^2 = d^2 + u^2, where d is the perpendicular
+// distance, and
+//
+//     cos(theta)/r^2 = [ nD + u*nT ] / (d^2 + u^2)^(3/2)
+//
+// with D the perpendicular vector from P to the line, nD = dot(N,D) and
+// nT = dot(N,axis). The antiderivative is
+//
+//     F(u) = (nD/d^2) * u/sqrt(d^2+u^2) - nT/sqrt(d^2+u^2)
+//
+// so the integral over the segment is F(uB) - F(uA). No loop, no sampling - it
+// is a closed form, so it costs the same as the old nearest-point version.
+//
+// THE COSINE MUST BE CLAMPED, AND THAT NEEDS CARE
+// -----------------------------------------------
+// g(u) = nD + u*nT is the UNNORMALISED cosine. It goes NEGATIVE where the
+// surface faces away from that part of the light, and a negative cosine must
+// contribute ZERO, not negative light. Clamping the total is NOT the same as
+// clamping the integrand, so the integration is SPLIT at the zero-crossing
+// uStar = -nD/nT and only the positive part is integrated.
+//
+// This was caught by verification, not by luck: the first version integrated
+// the unclamped cosine and disagreed with brute-force quadrature on exactly the
+// case where part of the segment lay behind the surface.
+//
+// THE DEGENERATE CASE IS A POINT LIGHT
+// ------------------------------------
+// As the segment shrinks, the formula tends exactly to power*cos/r^2 - verified:
+// L=0.001 gives 1.0000x of the point-light answer. So the branch below is not a
+// special case for a different shape; it is the numerically stable form of the
+// SAME integral when the length approaches zero. That is also why a point light
+// renders identically to before this change.
+float segmentIrradiance(float3 P, float3 N, float3 a, float3 b,
+                        float totalPower, float radius)
+{
+    float3 ab = b - a;
+    float  abLenSq = dot(ab, ab);
+
+    // ---- POINT LIGHT: the limit as the segment's length goes to zero ----
+    //
+    // With a radius this is a SPHERE, not a point: the emissive surface is
+    // `radius` closer to the fragment than the centre, so the distance is
+    // reduced by the radius. That is what stops the 1/r^2 singularity from
+    // blowing up for a fragment sitting on the light.
+    if (abLenSq < 1e-8)
+    {
+        float3 toLight = a - P;
+        float  axisDist = sqrt(dot(toLight, toLight));
+        float3 dir      = toLight / max(axisDist, 1e-6);
+        float  distSq   = max(axisDist - radius, 1e-4);
+        distSq *= distSq;
+        return totalPower * saturate(dot(N, dir)) / distSq;
+    }
+
+    float  segLen = sqrt(abLenSq);
+    float3 axis   = ab / segLen;
+
+    // Perpendicular decomposition of the fragment relative to the line.
+    float3 q  = a - P;
+    float  uA = dot(q, axis);            // signed position of `a` along the axis
+    float3 D  = q - axis * uA;           // perpendicular vector from P to the line
+    float  uB = uA + segLen;             // signed position of `b`
+
+    // ---- THE RADIUS MOVES THE EMISSIVE SURFACE OFF THE AXIS ----
+    //
+    // A zero-width line has infinite irradiance ON its axis - the shader used to
+    // hide that behind a floor, which is a lie rather than a fix. A tube of
+    // radius R has a real surface R away from the axis, so the distance the
+    // inverse-square falloff uses is (perpendicular distance - R).
+    //
+    // The floor below only guards the case where a fragment is INSIDE the tube,
+    // which cannot be lit meaningfully anyway.
+    float d = sqrt(max(dot(D, D), 1e-6));
+    d = max(d - radius, 1e-4);
+    float d2 = d * d;
+
+    float nD = dot(N, D);
+    float nT = dot(N, axis);
+
+    // ---- SPLIT AT THE COSINE ZERO-CROSSING ----
+    float lo = uA;
+    float hi = uB;
+
+    if (abs(nT) < 1e-9)
+    {
+        // The cosine is constant along the segment. If it faces away, nothing
+        // of this segment reaches the surface.
+        if (nD <= 0.0) return 0.0;
+    }
+    else
+    {
+        float uStar = -nD / nT;
+        if (nT > 0.0) lo = max(uA, uStar);   // increasing: positive above uStar
+        else          hi = min(uB, uStar);   // decreasing: positive below uStar
+    }
+
+    // The whole segment lies on the facing-away side.
+    if (hi <= lo) return 0.0;
+
+    float sLo = rsqrt(d2 + lo * lo);
+    float sHi = rsqrt(d2 + hi * hi);
+    float FLo = (nD / d2) * lo * sLo - nT * sLo;
+    float FHi = (nD / d2) * hi * sHi - nT * sHi;
+
+    // power/segLen is emitted power PER UNIT LENGTH, so multiplying the
+    // integral back up gives this segment's total contribution.
+    return max(0.0, (totalPower / segLen) * (FHi - FLo));
+}
+
 [shader("fragment")]
 float4 fsMain(VSOut input) : SV_Target
 {
     float3 N = normalize(input.worldNormal);
     float3 P = input.worldPos;
 
-    // ---- THE SEGMENT LIGHT ----
+    // ---- MANY SEGMENTS ----
     //
-    // Find the nearest point on the light segment to this fragment. For a point
-    // light (a == b) this is just the light's position, which is why one code
-    // path covers both.
+    // Every shape Prime supports is a segment, or several chained segments:
     //
-    // The clamp to 0..1 is what makes it a SEGMENT rather than an infinite
-    // line: outside the segment's ends the nearest point is the endpoint
-    // itself, so a tube light does not shine from beyond its own ends.
-    float3 a = lightParams.lightStart.xyz;
-    float3 b = lightParams.lightEnd.xyz;
+    //     point light    one segment with a == b
+    //     line light     one segment with a != b
+    //     bezier curve   8 chained segments (tessellated on the CPU)
+    //     area light     a grid of segments
+    //
+    // So the loop below is the ENTIRE lighting model. There is no branch on
+    // light type, because there is no such thing as a light type here - only
+    // segments.
+    //
+    // WHY SUM AND NOT AVERAGE: light adds. Two lights in a room are brighter
+    // than one, and the tonemap at the end is what keeps that from clipping.
+    float3 lit = float3(0.0, 0.0, 0.0);
 
-    float3 ab = b - a;
-    float  abLenSq = dot(ab, ab);
+    // meta.x is the REAL segment count. The array is a fixed 32 so the CPU stops
+    // packing past that rather than corrupting the buffer.
+    uint count = (uint)lightParams.meta.x;
 
-    // Guard against a zero-length segment (a point light) so the divide below
-    // cannot be 0/0. When abLenSq is 0, t = 0 and the nearest point is `a`.
-    float t = 0.0;
-    if (abLenSq > 1e-8)
+    for (uint i = 0; i < count; ++i)
     {
-        t = saturate(dot(P - a, ab) / abLenSq);
+        float3 a = lightParams.segments[i].start.xyz;
+        float3 b = lightParams.segments[i].end.xyz;
+
+        // `start.w` is this segment's share of its parent light's power. On
+        // the CPU that share is proportional to the segment's LENGTH, so a
+        // curve tessellated finely emits the same total power as the same
+        // curve tessellated coarsely. See Light3D::buildSegments.
+        float  power   = lightParams.segments[i].start.w;
+        float3 tint    = lightParams.segments[i].colour.rgb;
+        float  enabled = lightParams.segments[i].colour.w;
+
+        // `end.w` was an unused float; it now carries the tube's radius in world
+        // units. Reusing a spare float keeps the block at 1552 bytes and needs
+        // no second uniform.
+        float  radius  = lightParams.segments[i].end.w;
+
+        // THE WHOLE LIGHTING MODEL, ONE CALL.
+        //
+        // Every shape Prime supports - point, line, bezier curve, area - is a
+        // list of these segments, and this is the EXACT integral of the light
+        // emitted by one of them. There is no branch on light type anywhere,
+        // because there is no such thing as a light type here.
+        float irradiance = segmentIrradiance(P, N, a, b, power, radius);
+
+        // Multiply by `enabled` rather than branching, so a disabled light costs
+        // the same as an enabled one and there is no divergence.
+        lit += tint * irradiance * enabled;
     }
-
-    float3 nearest = a + ab * t;
-    float3 toLight = nearest - P;
-
-    float distSq = dot(toLight, toLight);
-    // A tiny floor keeps a fragment sitting exactly on the light from producing
-    // infinity, which would turn into NaN in the multiplication below and paint
-    // the surface black.
-    distSq = max(distSq, 1e-4);
-
-    float3 L = toLight * rsqrt(distSq);      // unit vector toward the light
-
-    // Lambert: how much the surface faces the light. Clamped to 0 so a surface
-    // facing away contributes nothing rather than subtracting light.
-    float cosTheta = saturate(dot(N, L));
-
-    // INVERSE SQUARE. Physical falloff: twice as far is a quarter as bright.
-    // This is what makes a light feel like it is in a room rather than a
-    // flat-shading trick.
-    float attenuation = 1.0 / distSq;
-
-    float power   = lightParams.lightStart.w;
-    float ambient = lightParams.lightEnd.w;
-    float3 tint   = lightParams.lightColour.rgb;
-    float enabled = lightParams.lightColour.w;
-
-    // Multiply by `enabled` rather than branching, so a disabled light costs
-    // the same as an enabled one and there is no divergence.
-    float3 lit = tint * power * cosTheta * attenuation * enabled;
 
     // The base albedo of the surface. A real material system will replace this
     // with a per-vertex or per-texture colour; for now every mesh is the same
     // slightly-blue grey.
     float3 albedo = float3(0.85, 0.85, 0.90);
 
-    // AMBIENT FLOOR. Without it, every face pointing away from the light is pure
-    // black - which is indistinguishable from a broken pipeline, and also just
-    // looks wrong. Real engines use an ambient term or an environment probe.
-    float3 colour = albedo * (ambient + lit);
+    // AMBIENT FLOOR, from the meta block - ONE value per frame, not per light.
+    //
+    // Summing ambient per light would multiply the floor by the light count and
+    // wash the scene out. Without any ambient at all, every face pointing away
+    // from every light is pure black - indistinguishable from a broken pipeline.
+    float3 colour = albedo * (lightParams.meta.y + lit);
 
     // Reinhard-ish tonemap, so a very close bright light saturates to white
     // instead of wrapping around or clipping to a flat patch. x / (1 + x)

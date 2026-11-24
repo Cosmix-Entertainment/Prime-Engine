@@ -108,8 +108,10 @@ void Mesh::createDepthOnlyPipeline() {
                                 "depth_prepass");
 }
 
-void Mesh::setLight(const Light3D* l) {
-    light = l;
+void Mesh::setLights(const std::vector<const Light3D*>& l) {
+    // A plain copy: the vector holds pointers into the tree, and the window
+    // rebuilds it every frame, so there is nothing to own or free here.
+    lights = l;
 }
 
 void Mesh::setDepthAlreadyWritten(bool written) {
@@ -297,85 +299,96 @@ void Mesh::draw(FrameContext* ctx) {
     // up exactly between the passes.
     pass->setPipeline(inPrepass ? depthShader.handle() : shader.handle());
 
-    // Push the light AFTER the pipeline bind and BEFORE the draw.
+    // Push the lights AFTER the pipeline bind and BEFORE the draw.
     //
-    // The depth pass does not need it - its fragment shader writes nothing, so
-    // lighting would be wasted work. Pushing it there would also be harmless,
-    // but skipping it keeps the prepass as cheap as it is meant to be.
+    // The depth pass does not need them - its fragment shader writes nothing, so
+    // lighting would be wasted work. Pushing them there would also be harmless,
+    // but skipping keeps the prepass as cheap as it is meant to be.
     if (!inPrepass) {
         LightBlock block = {};
 
-        // The segment. With only `position` today the two endpoints are EQUAL,
-        // which is the degenerate case: a point light. That is not a
-        // placeholder - it is the verified behaviour of the segment model, so
-        // when PolyLight3D adds a real end position this code does not change.
-        Vec3 p        = Vec3(0.0f, 2.0f, 0.0f);   // no light: park it out of the way
-        Vec3 endPoint = p;                        // collapsed: a point light
-        float power   = 0.0f;
+        // AMBIENT IS ONE VALUE PER FRAME, not per light.
+        //
+        // With one light it could live in the light; with many, summing an
+        // ambient term per light would multiply the floor by the light count and
+        // wash the scene out. So the block carries one ambient, taken from the
+        // first light that has an opinion.
+        //
+        // The default keeps an unlit surface dark grey rather than pure black -
+        // black is indistinguishable from a broken pipeline.
         float ambient = 0.15f;
-        Vec3  colour  = Vec3(1.0f, 1.0f, 1.0f);
-        float enabled = 0.0f;
 
-        if (light != nullptr) {
-            // THE LIGHT'S COMPOSED WORLD POSITION, not its raw local position.
-            //
-            // Now that every node owns a Transform3D and composes with its
-            // ancestors, a light's local position says nothing about where it
-            // actually is. A light parented under a moving node must light the
-            // scene from where the node put it, in world space.
-            //
-            // The same matrix the mesh itself uses (ctx->parentWorld) applies to
-            // the light, because the light lives in the same subtree.
-            Mat4 lightWorld = light->worldMatrix(ctx->parentWorld);
+        // ---- PACK EVERY LIGHT INTO ONE FLAT SEGMENT ARRAY ----
+        //
+        // This is where "many lights" and "weird shapes" turn out to be the SAME
+        // feature. A light does not hand over a shape - it hands over SEGMENTS:
+        //
+        //     point light    1 segment, both endpoints equal
+        //     line light     1 segment
+        //     bezier curve   N chained segments (tessellated inside the light)
+        //
+        // The shader never learns what a curve is. It loops over segments.
+        int used = 0;
+        int dropped = 0;
 
-            // The translation column IS the world position of the light's origin.
-            // (A composed matrix already contains everything its parts contain,
-            // so there is no second multiply here - that mistake was made once
-            // already in a debug trace.)
-            p = Vec3(lightWorld.m[12], lightWorld.m[13], lightWorld.m[14]);
+        for (const Light3D* l : lights) {
+            if (l == nullptr) continue;
 
-            // ---- THE SECOND ENDPOINT, IN WORLD SPACE ----
+            // A DISABLED LIGHT IS NOT A DROPPED LIGHT.
             //
-            // endPosition is a LOCAL offset, so it must go through the light's
-            // transform exactly like the origin does. The translation column is
-            // NOT enough here: an offset has to be ROTATED and SCALED by the
-            // light's orientation, not just moved.
+            // buildSegments() returns 0 for a disabled light, on purpose: it
+            // must not occupy slots in a 32-segment array shared by every light
+            // in the scene. But the "dropped" check below compares the number
+            // written against the number expected, so a disabled light looked
+            // identical to one that had been cut short by a full array.
             //
-            // Why local: if the end were stored as a world point, a light parented
-            // under a moving node would have its start move while its end stayed
-            // behind, so the segment would stretch and swing. As a local offset
-            // both endpoints transform together and the whole segment follows the
-            // node.
-            Vec3 endLocal = light->getEndPosition();
-            Vec3 endWorld(
-                lightWorld.m[0]*endLocal.x + lightWorld.m[4]*endLocal.y + lightWorld.m[8]*endLocal.z  + lightWorld.m[12],
-                lightWorld.m[1]*endLocal.x + lightWorld.m[5]*endLocal.y + lightWorld.m[9]*endLocal.z  + lightWorld.m[13],
-                lightWorld.m[2]*endLocal.x + lightWorld.m[6]*endLocal.y + lightWorld.m[10]*endLocal.z + lightWorld.m[14]);
-            endPoint = endWorld;
+            // The symptom was a log line that contradicted itself:
+            //     "1 light(s) dropped: segment array full (1/32 used)"
+            // 1 of 32 used is obviously not full. Skipping disabled lights here
+            // keeps "dropped" meaning exactly one thing: a light that had
+            // segments to write and ran out of room.
+            if (!l->isEnabled()) continue;
 
-            power   = light->getPower();
-            ambient = light->getAmbient();
-            colour  = light->getColour();
-            enabled = light->isEnabled() ? 1.0f : 0.0f;
+            // Ambient comes from the first light, so a scene with one light
+            // behaves exactly as it did before multi-light support.
+            if (used == 0) ambient = l->getAmbient();
+
+            // The light's composed world transform - the SAME matrix the mesh
+            // uses, because the light lives in the same subtree. A light
+            // parented under a moving node must light the scene from where the
+            // node put it, and its whole shape must move with it.
+            Mat4 lightWorld = l->worldMatrix(ctx->parentWorld);
+
+            const int remaining = kMaxLightSegments - used;
+            if (remaining <= 0) { ++dropped; continue; }
+
+            const int written = l->buildSegments(lightWorld, &block.segments[used], remaining);
+            used += written;
+
+            // A light whose shape needed more room than was left has been cut
+            // short. Count it so the frame can say so rather than silently
+            // rendering a partial curve.
+            if (written < (l->isCurved() ? l->getSubdivisions() : 1)) ++dropped;
         }
 
-        // start.xyz = position, start.w = power
-        block.start[0] = p.x; block.start[1] = p.y; block.start[2] = p.z;
-        block.start[3] = power;
+        // meta.x is the REAL segment count; the shader loops to this number and
+        // ignores the rest of the fixed array. meta.y is the ambient floor.
+        block.meta[0] = (float)used;
+        block.meta[1] = ambient;
+        block.meta[2] = 0.0f;
+        block.meta[3] = 0.0f;
 
-        // end.xyz = the OTHER end of the segment, in WORLD space. end.w = ambient.
+        // DROPPING IS LOGGED, NOT SILENT.
         //
-        // This used to be a copy of start, which collapsed the segment to a point
-        // and made every light a point light. Now it carries the real endpoint, so
-        // the SAME shader code lights a line with no shader change at all - the
-        // segment maths was already there, verified numerically before it was
-        // written.
-        block.end[0] = endPoint.x; block.end[1] = endPoint.y; block.end[2] = endPoint.z;
-        block.end[3] = ambient;
-
-        // colour.rgb = tint, colour.w = enabled
-        block.colour[0] = colour.x; block.colour[1] = colour.y; block.colour[2] = colour.z;
-        block.colour[3] = enabled;
+        // Past 32 segments the array is full and extra lights are skipped. That
+        // is visible (the scene is darker than it should be) but easy to mistake
+        // for a lighting bug, so it is named once per frame instead of left to
+        // be discovered.
+        if (dropped > 0) {
+            Prime::log("Mesh", "Lights",
+                "%d light(s) dropped: segment array full (%d/%d used)",
+                dropped, used, kMaxLightSegments);
+        }
 
         // FRAGMENT stage, slot 0. The fragment shader is the one that reads
         // LightParams for shading - the vertex shader reads the matrices.
