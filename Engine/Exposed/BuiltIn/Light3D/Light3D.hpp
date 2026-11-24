@@ -197,6 +197,58 @@ PrimeExposed(Light3D, VisualInstance3D) {
         // from a DataSource like everything else on a light.
         float radius = 0.0f;
 
+        // ===================================================================
+        // THE BENT PATH: straight leg -> corner -> straight leg
+        // ===================================================================
+        //
+        // A single quadratic bezier is NEVER straight - it curves along its
+        // whole length. So it cannot express "run along X, then turn and run
+        // along Z". That shape is a PATH: two straight legs meeting at a corner,
+        // with the corner rounded off.
+        //
+        // The corner is where these three fields come in. Leave cornerPosition
+        // at the origin and the light behaves exactly as it did before - a point,
+        // a straight line, or a single bezier. Set it and the light becomes a
+        // bent path instead.
+        //
+        // PRIORITY: if a corner is set, it WINS over controlPoint. A path with a
+        // rounded corner already contains a bezier (at the corner), so having
+        // both at once would be ambiguous. Documented rather than silently
+        // picking one.
+        Vec3 cornerPosition = Vec3(0.0f, 0.0f, 0.0f);
+
+        // ---- HOW ROUNDED THE CORNER IS: 0 = hard, 1 = fully blended ----
+        //
+        // This is the blend coefficient: between a completely hard stop-and-start
+        // and a full bezier curve.
+        //
+        //   0.0  two straight legs meeting at a sharp point (a hard corner)
+        //   0.5  half the corner rounded off
+        //   1.0  the widest smooth arc the corner allows
+        //
+        // HOW IT WORKS: the corner cuts back along each leg by
+        //     cut = blend * 0.5 * min(leg1Length, leg2Length)
+        // and a quadratic bezier bridges the two cut-back points THROUGH the
+        // original corner. At blend = 1 the cut is half the shorter leg, which is
+        // the widest arc that still leaves a straight piece of both legs.
+        //
+        // WHY HALF THE SHORTER LEG AND NOT THE WHOLE LEG: cutting back the FULL
+        // leg would swallow it entirely, leaving no straight part at all - the
+        // light would be all corner. Half keeps the shape recognisably a path.
+        //
+        // A NOTE ON LENGTH: rounding a corner makes the path SHORTER, not longer
+        // (measured 8.00 -> 7.24 for equal 4-unit legs), because the arc cuts
+        // ACROSS the corner rather than bulging outside it. That is correct for a
+        // fillet, and it is why this is not simply "a curve".
+        float cornerBlend = 1.0f;
+
+        // How many straight pieces the ROUNDED CORNER is broken into.
+        //
+        // The two straight legs need no subdivision - a straight leg is exactly
+        // one segment. Only the arc is approximated, so this counts corner pieces
+        // only. Clamped so the whole path fits the shared segment array.
+        int cornerSegments = 8;
+
     public:
         Light3D();
         virtual ~Light3D();
@@ -229,6 +281,24 @@ PrimeExposed(Light3D, VisualInstance3D) {
         // light dimmer than a line.
         void setRadius(float r);
 
+        // ---- THE BENT PATH ----
+        //
+        // Where the light turns. An offset from this node's position, like
+        // endPosition, so the whole path travels with the light.
+        //
+        // (0,0,0) means "no corner" - the light stays a point, a straight line or
+        // a single bezier, exactly as before.
+        void setCornerPosition(const Vec3& corner);
+
+        // How rounded the corner is, 0 = hard right angle, 1 = fully blended.
+        // Clamped to 0..1: outside that range the cut-back would either be
+        // negative (an arc bulging past the corner) or swallow a whole leg.
+        void setCornerBlend(float b);
+
+        // How many straight pieces the rounded corner is broken into.
+        // Clamped to 1..kMaxLightSegments.
+        void setCornerSegments(int n);
+
         // ---- TESSELATION: shape -> straight segments, in WORLD space ----
         //
         // This is the ONE place a light's shape becomes segments, and it is pure
@@ -248,6 +318,22 @@ PrimeExposed(Light3D, VisualInstance3D) {
         int buildSegments(const Mat4& worldMatrix,
                           LightSegment* out, int maxOut) const;
 
+        // ---- THE AXIS AS A WORLD-SPACE POLYLINE ----
+        //
+        // Same shape as buildSegments, but WITHOUT the radius caps and without
+        // power shares - just the points. The light GIZMO draws this, so the
+        // marker follows the real path instead of a straight chord across a
+        // corner.
+        //
+        // WHY IT REUSES THE SAME BUILDER: a gizmo that drew a DIFFERENT shape
+        // than the renderer lights would be worse than no gizmo - you would aim
+        // a light at what you see and hit something else.
+        //
+        // Writes at most `maxOut` points and returns how many. A polyline of N
+        // points is N-1 segments.
+        int buildWorldPolyline(const Mat4& worldMatrix,
+                               Vec3* out, int maxOut) const;
+
         // How long the segment is, in world units. Zero means a point light.
         //
         // A convenience for diagnostics. The shader does not need it - it works
@@ -257,10 +343,17 @@ PrimeExposed(Light3D, VisualInstance3D) {
         // Whether this light bends (has a control point).
         bool isCurved() const;
 
+        // Whether this light is a BENT PATH (has a corner). A bent path wins
+        // over controlPoint when both are set.
+        bool isBent() const;
+
         Vec3 getEndPosition() const;
         Vec3 getControlPoint() const;
         int  getSubdivisions() const;
         float getRadius() const;
+        Vec3 getCornerPosition() const;
+        float getCornerBlend() const;
+        int  getCornerSegments() const;
         Vec3 getColour() const;
         float getPower() const;
         float getAmbient() const;

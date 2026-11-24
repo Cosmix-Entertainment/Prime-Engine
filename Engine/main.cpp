@@ -327,6 +327,45 @@ int main() {
                  : "BENT (shape changes with n)");
     }
 
+    // ---- THE BENT PATH: along X, then up Z, with a rounded corner ----
+    //
+    // PRIME_BENT_LIGHT=1 builds exactly the shape that a single bezier CANNOT:
+    // a straight leg along X, a corner, then a straight leg along Z. A quadratic
+    // bezier curves along its WHOLE length, so it can never be straight-then-
+    // straight. A path with a rounded corner is the right shape for that.
+    //
+    // PRIME_BENT_BLEND sets the blend coefficient: 0 = hard right angle,
+    // 1 = fully rounded, anything between = partially rounded. This is the
+    // "blend between a full bezier and a completely hard stop-and-start" knob.
+    //
+    // WHAT TO EXPECT from the geometry alone (verified in Python before writing
+    // this):
+    //   blend 0.0  -> 3 points, arc 8.00 (two 4-unit legs, sharp corner)
+    //   blend 0.5  -> arc 7.62
+    //   blend 1.0  -> arc 7.24
+    // Rounding makes the path SHORTER because the arc cuts ACROSS the corner.
+    if (getenv("PRIME_BENT_LIGHT") && light != nullptr) {
+        // Along +X for 4 units, then along +Z for 4 units. The engine is Y-up,
+        // so "up" in the sense of leaving the floor means Z here - this is the
+        // bend you asked for, in the plane the floor lies in, which is what
+        // makes it visible from the camera.
+        light->setCornerPosition(Vec3(4.0f, 0.0f, 0.0f));
+        light->setEndPosition(Vec3(4.0f, 0.0f, 4.0f));
+
+        float blend = 1.0f;
+        if (const char* e = getenv("PRIME_BENT_BLEND")) blend = (float)std::atof(e);
+        light->setCornerBlend(blend);
+
+        int cs = 8;
+        if (const char* e = getenv("PRIME_BENT_SEGS")) cs = std::atoi(e);
+        light->setCornerSegments(cs);
+
+        Prime::log("Main", nullptr,
+            "BENT LIGHT: corner (4,0,0), end (4,0,4), blend %.2f, %d corner segments, arc %.3f",
+            light->getCornerBlend(), light->getCornerSegments(),
+            light->segmentLength());
+    }
+
     // ---- REAL-PATH GIZMO SWITCH ----
     //
     // Set BEFORE the loop, so it applies from the first frame. Doing it inside

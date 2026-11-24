@@ -37,6 +37,114 @@ namespace {
         return control * (2.0f * u * t) + end * (t * t);
     }
 
+    // A point on a quadratic bezier with an EXPLICIT start point.
+    //
+    // bezierAt() above assumes P0 is the origin, which is true for a light's
+    // main curve (the light's own position IS the start). A rounded CORNER does
+    // not start at the origin - it starts at a point cut back along the first
+    // leg - so it needs the full three-point form.
+    Vec3 bezier3(const Vec3& p0, const Vec3& p1, const Vec3& p2, float t) {
+        float u = 1.0f - t;
+        return p0 * (u * u) + p1 * (2.0f * u * t) + p2 * (t * t);
+    }
+
+    // ===================================================================
+    // BUILD A LIGHT'S AXIS AS A POLYLINE, IN LOCAL SPACE
+    // ===================================================================
+    //
+    // This is the single place a light's SHAPE is decided. Everything after it
+    // - power shares, radius caps, packing into GPU segments - is shape-agnostic,
+    // so it works for a point, a line, a curve and a bent path alike.
+    //
+    // WHY ONE BUILDER AND NOT FOUR: those later steps are careful code (the caps
+    // in particular, which double-count if you get them wrong). Four copies of
+    // careful code is exactly the duplication that lets copies drift.
+    //
+    // Returns how many points were written. A polyline of N points is N-1
+    // segments.
+    int buildAxisPolyline(const Vec3& endPos, const Vec3& control,
+                          const Vec3& corner, float blend,
+                          int subdiv, int cornerSegs,
+                          Vec3* pts, int maxPts) {
+        const bool bent = (corner.x != 0.0f || corner.y != 0.0f || corner.z != 0.0f);
+
+        // ---- A BENT PATH WINS OVER A SINGLE CURVE ----
+        //
+        // A path with a rounded corner already contains a bezier at the corner,
+        // so having both at once is ambiguous. This is a DOCUMENTED priority,
+        // not a silent choice.
+        if (bent) {
+            const Vec3 O(0.0f, 0.0f, 0.0f);
+            const Vec3 C = corner;
+            const Vec3 E = endPos;
+
+            const Vec3  d1   = C - O;
+            const Vec3  d2   = E - C;
+            const float len1 = d1.length();
+            const float len2 = d2.length();
+
+            // A leg of zero length means there is no corner to round: the path
+            // is really one straight leg, so return the two points that matter.
+            if (len1 < 1e-9f || len2 < 1e-9f) {
+                pts[0] = O;
+                pts[1] = (len1 < 1e-9f) ? E : C;
+                return 2;
+            }
+
+            // ---- BLEND 0 IS A HARD CORNER ----
+            // Two straight legs meeting exactly at C. No arc at all.
+            if (blend <= 0.0f) {
+                pts[0] = O; pts[1] = C; pts[2] = E;
+                return 3;
+            }
+
+            // ---- HOW FAR TO CUT BACK ALONG EACH LEG ----
+            //
+            // Half the SHORTER leg at blend = 1 is the natural maximum: cutting
+            // back the FULL leg would swallow it entirely, leaving no straight
+            // part at all - the light would be all corner.
+            const float cut = blend * 0.5f * (len1 < len2 ? len1 : len2);
+
+            const Vec3 A = C - d1.normalised() * cut;   // leg 1 stops being straight
+            const Vec3 B = C + d2.normalised() * cut;   // leg 2 starts being straight
+
+            // Points: O, A, then the arc - whose LAST point is B - then E.
+            int cs = cornerSegs < 1 ? 1 : cornerSegs;
+            const int maxCs = maxPts - 3;               // room for O, A, E + the arc
+            if (cs > maxCs) cs = maxCs;
+            if (cs < 1) return 0;                       // cannot fit even one arc piece
+
+            pts[0] = O;
+            pts[1] = A;
+            for (int i = 1; i <= cs; ++i) {
+                pts[1 + i] = bezier3(A, C, B, (float)i / (float)cs);
+            }
+            pts[2 + cs] = E;
+            return cs + 3;
+        }
+
+        // ---- A SINGLE CURVE ----
+        if (control.x != 0.0f || control.y != 0.0f || control.z != 0.0f) {
+            int n = subdiv < 1 ? 1 : subdiv;
+            const int maxN = maxPts - 1;
+            if (n > maxN) n = maxN;
+            pts[0] = Vec3(0.0f, 0.0f, 0.0f);
+            for (int i = 1; i <= n; ++i) {
+                pts[i] = bezierAt(control, endPos, (float)i / (float)n);
+            }
+            return n + 1;
+        }
+
+        // ---- STRAIGHT LINE, OR A POINT ----
+        //
+        // Both are two points. When endPos is the origin the two COINCIDE, which
+        // is the degenerate segment that a point light is - the shader handles it
+        // with its own branch, so no special case is needed here.
+        pts[0] = Vec3(0.0f, 0.0f, 0.0f);
+        pts[1] = endPos;
+        return 2;
+    }
+
 } // namespace
 
 // ===========================================================================
@@ -79,6 +187,25 @@ void Light3D::setRadius(float r) {
     radius = r;
 }
 
+void Light3D::setCornerPosition(const Vec3& c) { cornerPosition = c; }
+
+void Light3D::setCornerBlend(float b) {
+    // Clamped to 0..1. Below 0 the cut-back would be negative, so the arc would
+    // bulge PAST the corner instead of cutting across it. Above 1 it would
+    // swallow a whole leg, leaving no straight part at all.
+    if (b < 0.0f) b = 0.0f;
+    if (b > 1.0f) b = 1.0f;
+    cornerBlend = b;
+}
+
+void Light3D::setCornerSegments(int n) {
+    // Clamped like subdivisions: this multiplies GPU work, and the path has to
+    // fit inside the shared 32-segment array.
+    if (n < 1) n = 1;
+    if (n > kMaxLightSegments) n = kMaxLightSegments;
+    cornerSegments = n;
+}
+
 bool Light3D::isCurved() const {
     // A control point at the origin means "no bend", and that is the DEFAULT so
     // adding this field changed no existing scene.
@@ -90,6 +217,17 @@ bool Light3D::isCurved() const {
     return controlPoint.x != 0.0f ||
            controlPoint.y != 0.0f ||
            controlPoint.z != 0.0f;
+}
+
+bool Light3D::isBent() const {
+    // A corner at the origin means "no corner", which is the DEFAULT so adding
+    // this field changed no existing scene.
+    //
+    // Same exact comparison as isCurved(), for the same reason: any corner off
+    // the origin is a genuine turn, however slight.
+    return cornerPosition.x != 0.0f ||
+           cornerPosition.y != 0.0f ||
+           cornerPosition.z != 0.0f;
 }
 
 int Light3D::buildSegments(const Mat4& worldMatrix,
@@ -105,15 +243,25 @@ int Light3D::buildSegments(const Mat4& worldMatrix,
     // belt-and-braces guard for data that arrives from elsewhere.)
     if (!enabled) return 0;
 
-    // HOW MANY PIECES THIS SHAPE IS.
+    // ---- BUILD THE AXIS AS A POLYLINE ----
     //
-    // A point or a straight line is ONE segment, exactly - there is nothing to
-    // approximate. A curve is broken into `subdivisions` straight pieces because
-    // the shader has no idea what a curve is; it only ever sees segments.
-    const bool curved = isCurved();
-    int n = curved ? subdivisions : 1;
-    if (n < 1) n = 1;
-    if (n > maxOut) n = maxOut;
+    // EVERY shape is built the same way: a list of points in LOCAL space that
+    // the rest of this function turns into world-space segments. A point, a
+    // straight line, a single bezier and a bent path differ only in how many
+    // points that list has and where they are.
+    Vec3 localPts[kMaxLightSegments + 1];
+    int ptCount = buildAxisPolyline(endPosition, controlPoint, cornerPosition,
+                                    cornerBlend, subdivisions, cornerSegments,
+                                    localPts, maxOut + 1);
+
+    // A polyline needs at least two points to form a segment. If a shape somehow
+    // collapsed to one point, treat it as a point light at the origin.
+    if (ptCount < 2) {
+        localPts[1] = localPts[0];
+        ptCount = 2;
+    }
+
+    int n = ptCount - 1;
 
     // ---- POWER IS DIVIDED ACROSS THE PIECES, PROPORTIONAL TO LENGTH ----
     //
@@ -133,22 +281,12 @@ int Light3D::buildSegments(const Mat4& worldMatrix,
     // For a straight line the two are the same thing, so this change leaves
     // every existing straight-line light rendering exactly as before.
 
-    // Build the AXIS points in world space first, because power must follow the
-    // length the shader will actually integrate over - and a scaled light's
-    // world lengths differ from its local ones.
+    // To WORLD space. Power must follow the length the shader will actually
+    // integrate over, and a scaled light's world lengths differ from its local
+    // ones.
     Vec3 axisPts[kMaxLightSegments + 1];
-    for (int i = 0; i <= n; ++i) {
-        const float t = (float)i / (float)n;
-        Vec3 local;
-        if (curved) {
-            local = bezierAt(controlPoint, endPosition, t);
-        } else {
-            // A straight segment from the node's origin to endPosition. When
-            // endPosition is (0,0,0) both points coincide and this is a POINT
-            // light - the degenerate case of the segment model.
-            local = (i == 0) ? Vec3(0.0f, 0.0f, 0.0f) : endPosition;
-        }
-        axisPts[i] = toWorld(worldMatrix, local);
+    for (int i = 0; i < ptCount; ++i) {
+        axisPts[i] = toWorld(worldMatrix, localPts[i]);
     }
 
     float axisTotal = 0.0f;
@@ -249,29 +387,60 @@ int Light3D::buildSegments(const Mat4& worldMatrix,
     return n;
 }
 
-float Light3D::segmentLength() const {
-    // A straight light's length is just the distance to its endpoint.
-    if (!isCurved()) return endPosition.length();
+int Light3D::buildWorldPolyline(const Mat4& worldMatrix,
+                                 Vec3* out, int maxOut) const {
+    if (out == nullptr || maxOut < 2) return 0;
+    if (!enabled) return 0;
 
-    // A CURVE IS LONGER THAN ITS ENDPOINTS SUGGEST, so measure the tessellation
-    // rather than the straight line between the ends. A curve that doubles back
-    // can be far longer than the gap between start and end, and reporting the
-    // gap would be a lie.
-    int n = subdivisions < 1 ? 1 : subdivisions;
+    Vec3 local[kMaxLightSegments + 1];
+    const int count = buildAxisPolyline(endPosition, controlPoint, cornerPosition,
+                                        cornerBlend, subdivisions, cornerSegments,
+                                        local, maxOut);
+    if (count < 2) return 0;
+
+    for (int i = 0; i < count; ++i) {
+        out[i] = toWorld(worldMatrix, local[i]);
+    }
+    return count;
+}
+
+float Light3D::segmentLength() const {
+    // A PLAIN STRAIGHT LIGHT needs no tessellation: its length is the distance
+    // to its endpoint. This is the common case and the cheap path.
+    if (!isCurved() && !isBent()) return endPosition.length();
+
+    // EVERYTHING ELSE IS MEASURED FROM THE POLYLINE, not from the endpoints.
+    //
+    // A curve that doubles back can be far longer than the gap between start and
+    // end. A BENT PATH is the sharpest example: its endpoints are the diagonal of
+    // the corner, so the straight-line distance under-reports it badly. And
+    // rounding a corner makes the path SHORTER than the hard corner (8.00 ->
+    // 7.24 for equal 4-unit legs), which only falls out correctly if the arc is
+    // actually measured.
+    //
+    // This reuses buildAxisPolyline so there is exactly one definition of the
+    // shape - a diagnostic that measured a DIFFERENT shape than the renderer
+    // would be worse than no diagnostic at all.
+    Vec3 pts[kMaxLightSegments + 1];
+    const int count = buildAxisPolyline(endPosition, controlPoint, cornerPosition,
+                                        cornerBlend, subdivisions, cornerSegments,
+                                        pts, kMaxLightSegments + 1);
+    if (count < 2) return 0.0f;
+
     float total = 0.0f;
-    Vec3 prev(0.0f, 0.0f, 0.0f);
-    for (int i = 1; i <= n; ++i) {
-        Vec3 p = bezierAt(controlPoint, endPosition, (float)i / (float)n);
-        total += (p - prev).length();
-        prev = p;
+    for (int i = 0; i < count - 1; ++i) {
+        total += (pts[i + 1] - pts[i]).length();
     }
     return total;
 }
 
-Vec3  Light3D::getEndPosition()  const { return endPosition; }
-Vec3  Light3D::getControlPoint() const { return controlPoint; }
-int   Light3D::getSubdivisions() const { return subdivisions; }
-float Light3D::getRadius()       const { return radius; }
+Vec3  Light3D::getEndPosition()   const { return endPosition; }
+Vec3  Light3D::getControlPoint()  const { return controlPoint; }
+int   Light3D::getSubdivisions()  const { return subdivisions; }
+float Light3D::getRadius()        const { return radius; }
+Vec3  Light3D::getCornerPosition() const { return cornerPosition; }
+float Light3D::getCornerBlend()   const { return cornerBlend; }
+int   Light3D::getCornerSegments() const { return cornerSegments; }
 Vec3  Light3D::getColour()       const { return colour; }
 float Light3D::getPower()        const { return power; }
 float Light3D::getAmbient()      const { return ambient; }

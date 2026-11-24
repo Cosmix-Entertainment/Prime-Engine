@@ -30,16 +30,18 @@
 // on, so a gizmo behind a wall is correctly hidden - which is what you want: the
 // light is in the room, and if a wall is between you and it you should not see it.
 
-// The light's own parameters. Layout MUST match LightParams in triangle.slang and
-// LightBlock in Mesh.hpp - three float4s, 48 bytes. Reusing the same struct means
-// the SAME push feeds both the shading pass and the gizmo, so they can never
-// disagree about where the light is.
-struct LightParams
-{
-    float4 lightStart;    // xyz = start of segment, w = power
-    float4 lightEnd;      // xyz = end of segment,   w = ambient (unused here)
-    float4 lightColour;   // rgb = colour,           w = enabled
-};
+// NO SHARED LightParams STRUCT HERE ANY MORE.
+//
+// There used to be one, with a comment saying its layout "MUST match
+// LightParams in triangle.slang". That stopped being true when the shading
+// pass moved to a meta block plus a segments[32] array. A comment claiming a
+// match that no longer exists is worse than no comment - so the struct is gone
+// and the gizmo carries its own parameters below.
+//
+// The two do not need to agree byte for byte any more: the gizmo receives the
+// light's POLYLINE, the shader receives SEGMENTS. Both come from the same
+// builder on the CPU (Light3D::buildWorldPolyline and buildSegments), which is
+// where agreement actually matters.
 
 // The camera, at DescriptorSet 1 - SDL3 GPU requires VERTEX uniform buffers
 // there. See triangle.slang for the full explanation of why this binding is not
@@ -57,14 +59,23 @@ struct GlobalParams
 // slot 0 in their respective stages, and pushing two different slots in one
 // stage only fills the first.
 //
-// Rather than fight that, the gizmo combines both into ONE struct. It is 64
-// bytes, which is nothing, and it makes the mapping unambiguous.
+// Rather than fight that, the gizmo combines everything into ONE struct.
+//
+// WHY IT NOW CARRIES A POINT ARRAY: a light can be a bent path or a curve, and
+// drawing a straight line from start to end would show a CHORD - a diagonal
+// across the corner - while the light actually follows the arc. A marker that
+// lies about where the light is, is worse than no marker: you would aim the
+// light at what you see and light something else.
+//
+// So the CPU hands over the real polyline and the shader joins the dots.
+static const int kMaxGizmoPoints = 33;   // MUST MATCH kMaxGizmoPoints on the CPU
+
 struct GizmoParams
 {
-    float4x4 mvp;         // projection * view
-    float4   lightStart;  // xyz = start, w = power
-    float4   lightEnd;    // xyz = end,   w = ambient
-    float4   lightColour; // rgb = colour, w = enabled
+    float4x4 mvp;                     // projection * view
+    float4   lightColour;             // rgb = colour, w = enabled
+    float4   meta;                    // x = point count, y = 1 when this is a POINT light
+    float4   points[kMaxGizmoPoints]; // xyz = one point along the light's axis
 };
 
 [[vk::binding(0, 1)]]
@@ -96,40 +107,48 @@ struct VSOut
 [shader("vertex")]
 VSOut vsMain(uint vertexID : SV_VertexID)
 {
-    float3 a = gizmoParams.lightStart.xyz;
-    float3 b = gizmoParams.lightEnd.xyz;
-
-    // Is this a line or a point? Compare the endpoints. A point light pushes
-    // end == start, so this is the same test the fragment shader uses.
-    float3 ab = b - a;
-    bool isLine = dot(ab, ab) > 1e-8;
+    int  count   = (int)gizmoParams.meta.x;
+    bool isPoint = gizmoParams.meta.y > 0.5;
 
     float3 worldPos;
 
-    if (isLine)
-    {
-        // Two vertices: the segment's two endpoints. Nothing else.
-        worldPos = (vertexID == 0u) ? a : b;
-    }
-    else
+    if (isPoint)
     {
         // Six vertices: three axis-aligned bars through the point, as a cross.
         //   0,1 -> X   -size .. +size
         //   2,3 -> Y
         //   4,5 -> Z
-        float3 axis;
-        float sign;
+        float3 c = gizmoParams.points[0].xyz;
 
+        float3 axis;
         if (vertexID < 2u)      { axis = float3(1.0, 0.0, 0.0); }
         else if (vertexID < 4u) { axis = float3(0.0, 1.0, 0.0); }
         else                    { axis = float3(0.0, 0.0, 1.0); }
 
-        // Even indices go to -size, odd to +size. That ordering means vertex
-        // pairs (0,1), (2,3), (4,5) form the three separate line segments a
-        // LINELIST expects.
-        sign = ((vertexID & 1u) == 0u) ? -1.0 : 1.0;
+        // Even indices go to -size, odd to +size, so the pairs (0,1), (2,3),
+        // (4,5) are the three separate segments a LINE LIST expects.
+        float sign = ((vertexID & 1u) == 0u) ? -1.0 : 1.0;
 
-        worldPos = a + axis * (kGizmoSize * sign);
+        worldPos = c + axis * (kGizmoSize * sign);
+    }
+    else
+    {
+        // A LINE LIST over CONSECUTIVE POINTS. Each pair of vertices is one
+        // piece of the path:
+        //
+        //     vertices 0,1 -> points[0], points[1]
+        //     vertices 2,3 -> points[1], points[2]
+        //     vertices 4,5 -> points[2], points[3]
+        //
+        // So the segment index is vertexID/2 and the end within it is vertexID&1.
+        // That makes the marker follow a bent path or a curve exactly, with no
+        // chord across the corner.
+        uint seg = vertexID / 2u;
+        uint idx = seg + (vertexID & 1u);
+        // Clamp rather than read past the array: a stray extra vertex must not
+        // sample garbage, it should just repeat the last point.
+        if (idx >= (uint)count) idx = (uint)count - 1u;
+        worldPos = gizmoParams.points[idx].xyz;
     }
 
     VSOut out;

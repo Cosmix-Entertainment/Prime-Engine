@@ -318,24 +318,38 @@ void TLWindow::drawLightGizmo(FrameContext* ctx, const Light3D* light) {
     if (!gizmosEnabled) return;
     if (!ensureGizmoPipeline()) return;
 
-    // ---- THE GIZMO IS PUSHED IN WORLD SPACE, USING THE SAME NUMBERS AS SHADING ----
+    // ---- THE GIZMO DRAWS THE LIGHT'S REAL POLYLINE ----
     //
-    // The gizmo must show where the light ACTUALLY is, which with composition is
-    // its world position, not its local one. This is the same computation
-    // Mesh::draw() does for the shading push, deliberately: if the two used
-    // different maths, the marker would drift away from the light it marks - the
-    // most confusing possible bug, because both would look "fine" on their own.
+    // IT USED TO DRAW A CHORD: two vertices, start and end. That was fine while
+    // every light was a straight segment, but a bent path or a curve follows a
+    // POLYLINE - so a chord would draw a diagonal straight across the corner
+    // while the light actually curves around it.
+    //
+    // A marker that lies about where the light is, is worse than no marker: you
+    // would aim the light at what you see and light something else.
+    //
+    // The points come from Light3D::buildWorldPolyline, which is the SAME
+    // builder the shading path uses - so the marker and the light can never
+    // disagree about the shape.
     //
     // ctx->parentWorld is the ancestor matrix for THIS window's children. The
     // light lives in the same subtree, so the same matrix applies.
     Mat4 lightWorld = light->worldMatrix(ctx->parentWorld);
-    Vec3 a(lightWorld.m[12], lightWorld.m[13], lightWorld.m[14]);
 
-    Vec3 endLocal = light->getEndPosition();
-    Vec3 b(
-        lightWorld.m[0]*endLocal.x + lightWorld.m[4]*endLocal.y + lightWorld.m[8]*endLocal.z  + lightWorld.m[12],
-        lightWorld.m[1]*endLocal.x + lightWorld.m[5]*endLocal.y + lightWorld.m[9]*endLocal.z  + lightWorld.m[13],
-        lightWorld.m[2]*endLocal.x + lightWorld.m[6]*endLocal.y + lightWorld.m[10]*endLocal.z + lightWorld.m[14]);
+    // MUST MATCH kMaxGizmoPoints in light_gizmo.slang. 33 points is 32 segments,
+    // which is the same budget the shading path has (kMaxLightSegments).
+    constexpr int kMaxGizmoPoints = 33;
+
+    Vec3 pts[kMaxGizmoPoints];
+    int pointCount = light->buildWorldPolyline(lightWorld, pts, kMaxGizmoPoints);
+    if (pointCount < 2) return;
+
+    // ---- IS THIS A POINT LIGHT? ----
+    //
+    // A point light's polyline is two COINCIDENT points. The shader draws a cross
+    // for that case rather than a zero-length line, which would be invisible.
+    const Vec3 spread = pts[1] - pts[0];
+    const bool isPoint = spread.dot(spread) < 1e-12f;
 
     // ---- PUSH THE UNIFORMS: ONE PUSH, ONE STRUCT ----
     //
@@ -350,21 +364,30 @@ void TLWindow::drawLightGizmo(FrameContext* ctx, const Light3D* light) {
 
     struct GizmoParams {
         float mvp[16];
-        float lightStart[4];
-        float lightEnd[4];
         float lightColour[4];
+        float meta[4];
+        float points[kMaxGizmoPoints][4];
     };
     GizmoParams gp = {};
 
     for (int i = 0; i < 16; ++i) gp.mvp[i] = ctx->viewProjection->m[i];
 
-    gp.lightStart[0] = a.x; gp.lightStart[1] = a.y; gp.lightStart[2] = a.z;
-    gp.lightStart[3] = light->getPower();
-    gp.lightEnd[0] = b.x; gp.lightEnd[1] = b.y; gp.lightEnd[2] = b.z;
-    gp.lightEnd[3] = light->getAmbient();
     Vec3 c = light->getColour();
     gp.lightColour[0] = c.x; gp.lightColour[1] = c.y; gp.lightColour[2] = c.z;
     gp.lightColour[3] = 1.0f;
+
+    // meta.x = how many points are valid, meta.y = 1 for a point light.
+    gp.meta[0] = (float)pointCount;
+    gp.meta[1] = isPoint ? 1.0f : 0.0f;
+    gp.meta[2] = 0.0f;
+    gp.meta[3] = 0.0f;
+
+    for (int i = 0; i < pointCount; ++i) {
+        gp.points[i][0] = pts[i].x;
+        gp.points[i][1] = pts[i].y;
+        gp.points[i][2] = pts[i].z;
+        gp.points[i][3] = 0.0f;
+    }
 
     if (ctx->gpuPass != nullptr) {
         ctx->gpuPass->pushUniform(Prime::GPU::ShaderStage::Vertex, 0, &gp, sizeof(gp));
@@ -372,11 +395,10 @@ void TLWindow::drawLightGizmo(FrameContext* ctx, const Light3D* light) {
 
     // ---- HOW MANY VERTICES ----
     //
-    // A LINE light is two vertices: its endpoints. A POINT light is six: three
-    // crossing bars. The shader decides the geometry from the same test - it is
-    // the vertex COUNT that tells it which shape to make.
-    bool isLine = light->segmentLength() > 1e-6f;
-    Uint32 vertexCount = isLine ? 2u : 6u;
+    // A LINE LIST needs TWO vertices per segment. A polyline of P points is P-1
+    // segments, so 2*(P-1) vertices. A point light is a fixed 6 (three crossing
+    // bars). The shader reads the same meta block to know which case it is in.
+    Uint32 vertexCount = isPoint ? 6u : (Uint32)(2 * (pointCount - 1));
 
     gizmoShader.drawGizmo(ctx->gpuPass, vertexCount);
 }
