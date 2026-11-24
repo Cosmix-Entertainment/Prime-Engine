@@ -128,6 +128,28 @@ namespace Prime::FileSystem {
     std::string readTextFile(const Path& path);
 
     // -----------------------------------------------------------------------
+    // Writing
+    // -----------------------------------------------------------------------
+
+    // Write `contents` to `path`, replacing anything already there.
+    //
+    // Returns false when the file cannot be opened for writing - a missing
+    // parent directory, no permission, or a path that names a directory.
+    //
+    // WHY THIS IS THE COUNTERPART TO readTextFile AND NOT A SEPARATE LAYER:
+    // a scene saver needs to write what the reader can read back. Keeping both
+    // in the same file means the two cannot drift - a writer that emitted
+    // something the reader could not parse would be a bug nobody notices until
+    // a save is loaded.
+    //
+    // Binary-safe, like readTextFile: bytes are written unchanged.
+    //
+    // DOES NOT CREATE PARENT DIRECTORIES. A missing directory is reported as a
+    // failure rather than silently invented, because a typo in a path should
+    // say so rather than scatter folders around the working directory.
+    bool writeTextFile(const Path& path, const std::string& contents);
+
+    // -----------------------------------------------------------------------
     // Asking about a path
     // -----------------------------------------------------------------------
 

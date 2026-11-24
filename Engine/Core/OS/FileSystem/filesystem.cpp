@@ -76,6 +76,32 @@ namespace Prime::FileSystem {
     }
 
     // -----------------------------------------------------------------------
+    // Writing
+    // -----------------------------------------------------------------------
+
+    bool writeTextFile(const Path& path, const std::string& contents) {
+        // TRUNC FIRST, deliberately: opening for output replaces whatever was
+        // there. A shorter new file must not leave the tail of an older, longer
+        // one behind - which is exactly what happens if you open in append mode
+        // and forget to truncate.
+        std::ofstream file(path.str(), std::ios::binary | std::ios::trunc);
+
+        if (!file.is_open()) {
+            // Missing parent directory, no permission, or the path names a
+            // directory. All the same answer: nothing was written.
+            return false;
+        }
+
+        file.write(contents.data(), (std::streamsize)contents.size());
+
+        // CHECK THE STREAM, NOT JUST is_open(). A disk that filled up during
+        // the write leaves a truncated file, and is_open() still says yes -
+        // reporting success there would hand back a scene file missing its
+        // last nodes.
+        return file.good();
+    }
+
+    // -----------------------------------------------------------------------
     // Asking about a path
     // -----------------------------------------------------------------------
     //

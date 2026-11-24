@@ -3,6 +3,9 @@
 #include "../Math/math.h"
 #include "../OS/FileSystem/filesystem.hpp"
 #include "MeshData.hpp"
+#include "ResourceStore.hpp"
+#include "Resources/MaterialResource/MaterialResource.hpp"
+#include "Resources/BezierCurve3D/BezierCurve3D.hpp"
 
 // The GPU seam. This header used to include SDL3/SDL.h for SDL_GPUBuffer; now
 // it names only Prime::GPU types, so it compiles against any backend.
@@ -166,9 +169,25 @@ namespace Prime {
     // constructed on first use and there is no initialisation-order problem.
     //
     // WHY A GLOBAL AND NOT SOMETHING OWNED BY THE ENGINE: every node that wants
-    // a mesh needs to reach the cache, and threading a pointer through every
+    // a resource needs to reach the cache, and threading a pointer through every
     // constructor would be noise. A global also means the cache outlives any
     // particular scene - which is what a resource cache should do.
+    //
+    // WHY IT NOW HOLDS STORES RATHER THAN ONE MAP
+    // -------------------------------------------
+    // It used to hold one map typed for meshes:
+    //
+    //     std::unordered_map<std::string, std::shared_ptr<MeshResource>>
+    //
+    // so every new resource type (material, font, curve) meant editing this
+    // class. That is backwards - the cache is a POLICY (load once, share by
+    // path, release when unused), and what it stores should not require
+    // touching it.
+    //
+    // Each type now gets its own ResourceStore<T>. Adding a type is one member
+    // and one accessor here; the policy lives in the template and never changes.
+    // "Infinite amounts" is therefore structural, not a promise: there is no
+    // list of known types anywhere, just a store per type that is asked for.
     class ResourceCache {
         public:
             // Get a mesh resource for a path, loading and uploading it on first
@@ -185,19 +204,26 @@ namespace Prime {
             std::shared_ptr<MeshResource> getMesh(GPU::Device* device,
                                                   const FileSystem::Path& path);
 
-            // How many resources are currently held. For diagnostics.
-            size_t size() const { return resources.size(); }
+            // How many resources are currently held, across every type. For
+            // diagnostics.
+            size_t size() const {
+                return meshes.size() + materials.size() + curves.size();
+            }
 
             // Drop every cached resource. Used on shutdown so GPU buffers are
             // released while the device is still alive - releasing after
             // SDL_DestroyGPUDevice is a use-after-free.
             void clear();
 
-        private:
-            // Keyed by the normalised path string. The value is a shared_ptr, so
-            // the cache itself holds one reference: a resource stays alive while
-            // either the cache holds it OR a mesh is using it.
-            std::unordered_map<std::string, std::shared_ptr<MeshResource>> resources;
+            // ---- THE TYPED STORES ----
+            //
+            // Public so a caller can reach a store directly and pass its own
+            // loader (see ResourceStore::get). Keeping them public rather than
+            // writing one accessor method per type is what makes a new type
+            // cost one line instead of a method.
+            ResourceStore<MeshResource>  meshes;
+            ResourceStore<MaterialResource> materials;
+            ResourceStore<BezierCurve3D> curves;
     };
 
     // The one global cache.

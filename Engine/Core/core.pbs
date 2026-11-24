@@ -23,3 +23,12 @@ include file "Runtime/Binding/Binding.cpp"
 
 # Resources: plain data and the loaders that fill it.
 using "Resources/resources.pbs"
+
+# Mesh generation: geometry built in code rather than loaded from a file.
+# Produces the same MeshData the .obj loader does, so nothing downstream cares
+# which one made it.
+include file "MeshGeneration/meshgen.cpp"
+
+# Scene save/load: a node tree as text, driven by the reflection table so any
+# class that registers its fields can be saved without extra code.
+include file "Scene/Scene.cpp"

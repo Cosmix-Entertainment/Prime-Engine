@@ -126,43 +126,46 @@ namespace Prime {
 
     std::shared_ptr<MeshResource> ResourceCache::getMesh(GPU::Device* device,
                                                          const FileSystem::Path& path) {
-        // NORMALISE FIRST. "assets/./crate.obj" and "assets/crate.obj" are the
-        // same file, so they must be the same cache entry - otherwise the same
-        // model is parsed and uploaded twice, which is the exact thing this
-        // cache exists to prevent.
-        FileSystem::Path normalised = FileSystem::normalise(path);
-        std::string key = normalised.str();
+        // THE POLICY LIVES IN ResourceStore NOW.
+        //
+        // This method used to own the whole cache: normalise the path, look it
+        // up, parse if missing, upload, store. All of that is identical for
+        // every resource type, so it moved into ResourceStore<T> and this is
+        // now just "here is how to make a MESH".
+        //
+        // The lambda captures the device because uploading needs it. A material
+        // loader would capture nothing - which is exactly why the loader is a
+        // parameter at the call site rather than a fixed signature on the store.
+        return meshes.get(path,
+            [device](const FileSystem::Path& p) -> std::shared_ptr<MeshResource> {
+                // Parse. An empty result is a normal answer for a missing or
+                // malformed file - not a crash.
+                MeshData parsed = Resources::loadObj(p);
+                if (parsed.empty()) return nullptr;
 
-        // Already loaded? Return the SAME object. This is the whole point.
-        auto it = resources.find(key);
-        if (it != resources.end()) {
-            return it->second;
-        }
-
-        // First request for this path: parse, upload, store.
-        MeshData parsed = Resources::loadObj(normalised);
-        if (parsed.empty()) {
-            Prime::log("ResourceCache", key.c_str(),
-                "Load Failed Or Empty - Not Cached");
-            return nullptr;
-        }
-
-        auto resource = std::make_shared<MeshResource>();
-        if (!resource->upload(device, std::move(parsed), normalised)) {
-            return nullptr;
-        }
-
-        resources.emplace(key, resource);
-        Prime::log("ResourceCache", key.c_str(),
-            "Cached (%zu resources total)", resources.size());
-        return resource;
+                auto resource = std::make_shared<MeshResource>();
+                if (!resource->upload(device, std::move(parsed), p)) {
+                    return nullptr;
+                }
+                return resource;
+            });
     }
 
     void ResourceCache::clear() {
-        // Dropping the map releases the cache's own reference to each resource.
-        // If nothing else holds one, the resource's destructor releases its GPU
-        // buffer - which must happen while the device is still alive.
-        resources.clear();
+        // EVERY STORE, in one place.
+        //
+        // Dropping a store releases the cache's own reference to each resource.
+        // If nothing else holds one, the resource's destructor runs - and for a
+        // MeshResource that destructor releases its GPU buffers, which MUST
+        // happen while the device is still alive.
+        //
+        // Forgetting a store here would leave its resources holding GPU handles
+        // past device destruction: a use-after-free that only shows up at exit.
+        // That is why this is a list of every store rather than a loop over a
+        // container of them - adding a type must be a deliberate edit here.
+        meshes.clear();
+        materials.clear();
+        curves.clear();
     }
 
     ResourceCache& resourceCache() {

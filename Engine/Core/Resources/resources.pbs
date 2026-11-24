@@ -4,3 +4,11 @@ include file "Loaders/ObjLoader.cpp"
 
 # MeshResource owns the GPU buffers and the cache shares them.
 include file "MeshResource.cpp"
+
+# Materials: the surface description (albedo, IOR, acoustics). Plain data.
+include file "Resources/MaterialResource/MaterialResource.cpp"
+include file "Loaders/MaterialLoader/MaterialLoader.cpp"
+
+# Curves: a path through space, flattened on the CPU to a polyline.
+include file "Resources/BezierCurve3D/BezierCurve3D.cpp"
+include file "Loaders/BezierCurve3D/BezierCurve3D.cpp"

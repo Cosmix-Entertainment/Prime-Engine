@@ -67,8 +67,6 @@ class Exposed {
     Handle handle;
 
     protected:
-        void SetName(std::string name);
-
         // Owned children. Because this is a vector of unique_ptr, the
         // destructor destroys every child automatically - that is what makes
         // "deleting a parent deletes its children" true without any manual
@@ -103,6 +101,23 @@ class Exposed {
         // This node's handle. Cheap to copy and safe to keep: it stays valid
         // across the node's lifetime, and resolves to nullptr afterwards.
         Handle getHandle() const;
+
+        // ---- NAME ACCESS ----
+        //
+        // The name is for HUMANS: log lines, binding errors, and now scene
+        // files. A scene needs to say "this node" in a way that survives
+        // reordering - a Handle is a runtime value and means nothing across a
+        // save/load, so the name is what a file records.
+        //
+        // WHY THESE ARE PUBLIC NOW: name was private and SetName protected, so
+        // nothing outside a subclass could read it, and only a subclass could
+        // write it. Serialisation has to do both from outside the hierarchy.
+        const std::string& GetName() const { return name; }
+
+        // Set the name from outside. Needed when LOADING a scene: the loader
+        // creates a node through RequestCreate, which knows only the CLASS name,
+        // and then restores the name the file recorded.
+        void SetName(std::string n);
 
     bool queue_deletion = false;
         Exposed();

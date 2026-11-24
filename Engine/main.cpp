@@ -11,9 +11,12 @@
 #include "Exposed/BuiltIn/Camera/Camera.hpp"
 #include "Core/Runtime/runtime.hpp"
 
+#include "Core/Scene/Scene.hpp"
+
 #include <chrono>
 #include <thread>
 #include <cstdlib>
+#include <string>
 
 // Finds the first child of `root` of type T. Returns nullptr if none.
 // A small helper because dynamic_cast scanning is about to happen three times
@@ -518,6 +521,69 @@ int main() {
             "COMPOSE: mesh2 orbits mesh1 at the origin, radius 4");
     }
 
+
+    // ---- SCENE ROUND-TRIP TEST ----
+    //
+    // PRIME_SCENE_TEST=1 saves the window's subtree, loads it into a fresh
+    // container, then SAVES THE LOADED COPY AGAIN and compares the two texts.
+    //
+    // WHY COMPARE THE WHOLE TEXT AND NOT ONE FIELD: the first version of this
+    // test compared a single mesh position - and both the original and the copy
+    // were at (0,0,0), so "MATCH" proved nothing at all. Re-serialising the
+    // loaded tree and diffing the ENTIRE text proves every field survived, and
+    // it fails on the first line that differs instead of quietly agreeing.
+    //
+    // WHY A FRESH CONTAINER: loading under the window would mix the copy in with
+    // the originals, so the second serialise would contain everything twice and
+    // the comparison would be meaningless.
+    if (getenv("PRIME_SCENE_TEST") && window != nullptr) {
+        const std::string original = Prime::Scene::serialiseScene(window);
+
+        Handle containerHandle = RequestCreate("Transform3D", "scene test container");
+        Exposed* container = handleTable().resolve(containerHandle);
+
+        if (container != nullptr) {
+            const int created = Prime::Scene::deserialiseScene(original, container);
+            const std::string reloaded = Prime::Scene::serialiseScene(container);
+
+            Prime::log("Main", nullptr,
+                "SCENE: %d nodes created, container has %zu children",
+                created, container->childCount());
+
+            // THE COMPONENT CHECK: exactly ONE transform per loaded node.
+            //
+            // This is the trap the loader was written to avoid. OnReady() creates
+            // a Transform3D automatically, so a loader that also recreated the
+            // saved one would leave TWO - and the saved position would be
+            // silently ignored, which looks like "the scene did not load".
+            for (const auto& child : container->getChildren()) {
+                if (child == nullptr) continue;
+                int transforms = 0;
+                for (const auto& sub : child->getChildren()) {
+                    if (sub == nullptr) continue;
+                    const char* t = handleTable().typeNameOf(sub->getHandle());
+                    if (t != nullptr && std::string(t) == "Transform3D") ++transforms;
+                }
+                Prime::log("Main", nullptr,
+                    "SCENE: node '%s' has %d transform component(s) %s",
+                    child->GetName().c_str(), transforms,
+                    transforms == 1 ? "OK" : "WRONG");
+            }
+
+            // THE ROUND-TRIP CHECK.
+            if (original == reloaded) {
+                Prime::log("Main", nullptr,
+                    "SCENE ROUND-TRIP: IDENTICAL (%zu bytes)", original.size());
+            }
+            else {
+                Prime::log("Main", nullptr,
+                    "SCENE ROUND-TRIP: DIFFERS - original %zu bytes, reloaded %zu",
+                    original.size(), reloaded.size());
+                Prime::log("Main", nullptr, "ORIGINAL:\n%s", original.c_str());
+                Prime::log("Main", nullptr, "RELOADED:\n%s", reloaded.c_str());
+            }
+        }
+    }
 
     // The frame loop. SDL events are pumped inside TLWindow::update(), which
     // runs as part of Update() - so there is no separate pump here. That is a
