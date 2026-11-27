@@ -1,240 +1,166 @@
 #include "platform.h"
 
-// Global app instance definition
-WaylandApp app = {};
+#include <vector>
 
-// ========== libdecor Callbacks ==========
+// ---------------------------------------------------------------------------
+// SDL platform layer
+// ---------------------------------------------------------------------------
+// This replaces the hand-rolled Wayland/EGL/libdecor layer. SDL owns the
+// display, the surface, the EGL context and the frame decorations, so none of
+// those handles appear here any more - NativeWindow only keeps what the engine
+// itself reads.
+//
+// Two things did NOT get simpler and are worth knowing:
+//
+//  1. glad's loader signature does not match SDL's. glad wants
+//     void*(*)(const char*); SDL_GL_GetProcAddress returns void(*)(void).
+//     A one-line wrapper bridges them. Without it gladLoadGLLoader fails.
+//
+//  2. Close detection. SDL delivers SDL_EVENT_WINDOW_CLOSE_REQUESTED as an
+//     event, not a flag on the window, so poll_events() has to know which
+//     windows exist to mark the right one. That is what the static list below
+//     is for.
 
-static void libdecor_frame_configure(struct libdecor_frame *frame,
-                                     struct libdecor_configuration *configuration,
-                                     void *user_data) {
-    Window *window = static_cast<Window*>(user_data);
-    
-    int width, height;
-    if (libdecor_configuration_get_content_size(configuration, frame, &width, &height)) {
-        if (width > 0 && height > 0) {
-            window->width = width;
-            window->height = height;
-            if (window->egl_window) {
-                wl_egl_window_resize(window->egl_window, width, height, 0, 0);
-            }
-        }
+static std::vector<NativeWindow*> gWindows;
+
+bool init_platform() {
+    // PRIME_VIDEO_DRIVER lets a run be forced onto a specific backend, which is
+    // the only way to compare them. Otherwise SDL picks what the session offers.
+    const char *forced = getenv("PRIME_VIDEO_DRIVER");
+    if (forced && *forced) {
+        SDL_SetHint(SDL_HINT_VIDEO_DRIVER, forced);
     }
-    
-    window->configured = true;
-    
-    struct libdecor_state *state = libdecor_state_new(window->width, window->height);
-    libdecor_frame_commit(frame, state, configuration);
-    libdecor_state_free(state);
-}
 
-static void libdecor_frame_close(struct libdecor_frame *frame, void *user_data) {
-    Window *window = static_cast<Window*>(user_data);
-    window->should_close = true;
-}
-
-static void libdecor_frame_commit(struct libdecor_frame *frame, void *user_data) {
-}
-
-static void libdecor_frame_dismiss_popup(struct libdecor_frame *frame,
-                                        const char *seat_name,
-                                        void *user_data) {
-}
-
-static struct libdecor_frame_interface libdecor_frame_iface = {
-    .configure = libdecor_frame_configure,
-    .close = libdecor_frame_close,
-    .commit = libdecor_frame_commit,
-    .dismiss_popup = libdecor_frame_dismiss_popup,
-};
-
-static void libdecor_error(struct libdecor *context,
-                          enum libdecor_error error,
-                          const char *message) {
-    fprintf(stderr, "libdecor error (%d): %s\n", error, message);
-}
-
-static struct libdecor_interface libdecor_iface = {
-    .error = libdecor_error,
-};
-
-// ========== Registry callback (simplified) ==========
-
-static void registry_global(void *data, struct wl_registry *registry,
-                           uint32_t name, const char *interface, uint32_t version) {
-    if (strcmp(interface, wl_compositor_interface.name) == 0) {
-        app.compositor = static_cast<wl_compositor*>(
-            wl_registry_bind(registry, name, &wl_compositor_interface, 4));
-    }
-}
-
-static void registry_global_remove(void *data, struct wl_registry *registry, uint32_t name) {
-    // Handle global removal if needed
-}
-
-static const struct wl_registry_listener registry_listener = {
-    .global = registry_global,
-    .global_remove = registry_global_remove,
-};
-
-// ========== Public Functions ==========
-
-bool init_wayland_egl() {
-    // Connect to Wayland
-    app.display = wl_display_connect(nullptr);
-    if (!app.display) {
-        fprintf(stderr, "Failed to connect to Wayland\n");
+    if (!SDL_Init(SDL_INIT_VIDEO)) {
+        fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
         return false;
     }
 
-    // Get registry and bind compositor
-    app.registry = wl_display_get_registry(app.display);
-    wl_registry_add_listener(app.registry, &registry_listener, nullptr);
-    wl_display_roundtrip(app.display);
-
-    if (!app.compositor) {
-        fprintf(stderr, "Failed to bind compositor\n");
-        return false;
-    }
-
-    // Initialize libdecor
-    app.decor_context = libdecor_new(app.display, &libdecor_iface);
-    if (!app.decor_context) {
-        fprintf(stderr, "Failed to create libdecor context\n");
-        return false;
-    }
-
-    // Initialize EGL
-    app.egl_display = eglGetDisplay(static_cast<EGLNativeDisplayType>(app.display));
-    if (app.egl_display == EGL_NO_DISPLAY) {
-        fprintf(stderr, "Failed to get EGL display\n");
-        return false;
-    }
-
-    EGLint major, minor;
-    if (!eglInitialize(app.egl_display, &major, &minor)) {
-        fprintf(stderr, "Failed to initialize EGL\n");
-        return false;
-    }
-
-    eglBindAPI(EGL_OPENGL_API);
-
-    // Choose EGL config
-    EGLint config_attribs[] = {
-        EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
-        EGL_RED_SIZE, 8,
-        EGL_GREEN_SIZE, 8,
-        EGL_BLUE_SIZE, 8,
-        EGL_ALPHA_SIZE, 8,
-        EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT,
-        EGL_NONE
-    };
-
-    EGLint num_configs;
-    if (!eglChooseConfig(app.egl_display, config_attribs, &app.egl_config, 1, &num_configs)) {
-        fprintf(stderr, "Failed to choose EGL config\n");
-        return false;
-    }
-
-    // Create shared EGL context
-    EGLint context_attribs[] = {
-        EGL_CONTEXT_MAJOR_VERSION, 3,
-        EGL_CONTEXT_MINOR_VERSION, 3,
-        EGL_NONE
-    };
-
-    app.egl_context = eglCreateContext(app.egl_display, app.egl_config, EGL_NO_CONTEXT, context_attribs);
-    if (app.egl_context == EGL_NO_CONTEXT) {
-        fprintf(stderr, "Failed to create EGL context\n");
-        return false;
-    }
-
-    app.running = true;
+    printf("[Platform] [Video driver '%s']\n", SDL_GetCurrentVideoDriver());
     return true;
 }
 
-Window* create_window(const char *title, int width, int height, float r, float g, float b) {
-    Window *window = static_cast<Window*>(calloc(1, sizeof(Window)));
+NativeWindow* create_window(const char *title, int width, int height, float r, float g, float b) {
+    // Depth buffer BEFORE the window: the attribute is read at context creation,
+    // so setting it later has no effect.
+    SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
+
+    SDL_Window *sdlWindow = SDL_CreateWindow(title, width, height, SDL_WINDOW_OPENGL);
+    if (!sdlWindow) {
+        fprintf(stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError());
+        return nullptr;
+    }
+
+    SDL_GLContext gl = SDL_GL_CreateContext(sdlWindow);
+    if (!gl) {
+        fprintf(stderr, "SDL_GL_CreateContext failed: %s\n", SDL_GetError());
+        SDL_DestroyWindow(sdlWindow);
+        return nullptr;
+    }
+    SDL_GL_MakeCurrent(sdlWindow, gl);
+
+    // glad wants a different signature than SDL provides - see the note above.
+    static auto sdlGetProc = [](const char *name) -> void* {
+        return (void*)SDL_GL_GetProcAddress(name);
+    };
+    if (!gladLoadGLLoader((GLADloadproc)+[](const char *n) -> void* {
+            return (void*)SDL_GL_GetProcAddress(n);
+        })) {
+        fprintf(stderr, "Failed to initialize GLAD\n");
+        SDL_GL_DestroyContext(gl);
+        SDL_DestroyWindow(sdlWindow);
+        return nullptr;
+    }
+    (void)sdlGetProc;
+
+    NativeWindow *window = new NativeWindow{};
+    window->window = sdlWindow;
+    window->gl = gl;
     window->width = width;
     window->height = height;
     window->r = r;
     window->g = g;
     window->b = b;
-    window->configured = false;
     window->should_close = false;
+    gWindows.push_back(window);
 
-    // Create Wayland surface
-    window->surface = wl_compositor_create_surface(app.compositor);
-
-    // Create libdecor frame (replaces xdg_surface + xdg_toplevel)
-    window->decor_frame = libdecor_decorate(app.decor_context, window->surface,
-                                           &libdecor_frame_iface, window);
-    libdecor_frame_set_title(window->decor_frame, title);
-    libdecor_frame_set_app_id(window->decor_frame, "Prime Engine");
-    libdecor_frame_map(window->decor_frame);
-
-    // Wait for configure
-    while (!window->configured) {
-        libdecor_dispatch(app.decor_context, 0);
-    }
-
-    // Create EGL window and surface
-    window->egl_window = wl_egl_window_create(window->surface, window->width, window->height);
-    window->egl_surface = eglCreateWindowSurface(app.egl_display, app.egl_config,
-                                                  window->egl_window, nullptr);
-
-    if (window->egl_surface == EGL_NO_SURFACE) {
-        fprintf(stderr, "Failed to create EGL surface\n");
-        return nullptr;
-    }
-
-    eglMakeCurrent(app.egl_display, window->egl_surface, window->egl_surface, app.egl_context);
-    if (!gladLoadGLLoader((GLADloadproc)eglGetProcAddress)) {
-        fprintf(stderr, "Failed to initialize GLAD\n");
-        return nullptr;
-    }
-
-    // Initial render
-    glViewport(0, 0, window->width, window->height);
-    glClearColor(window->r, window->g, window->b, 1.0f);
+    // Initial clear, so the window is never shown undefined.
+    glViewport(0, 0, width, height);
+    glClearColor(r, g, b, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);
-    eglSwapBuffers(app.egl_display, window->egl_surface);
-    wl_surface_commit(window->surface);
-    wl_display_flush(app.display);
+    SDL_GL_SwapWindow(sdlWindow);
 
     return window;
 }
 
-void render_window(Window *window) {
-    if (window->should_close) return;
-    
-    // Make this window's surface current
-    eglMakeCurrent(app.egl_display, window->egl_surface, window->egl_surface, app.egl_context);
+void render_window(NativeWindow *window) {
+    if (!window || window->should_close) return;
 
-    // Clear with window's color
+    SDL_GL_MakeCurrent(window->window, window->gl);
+
     glViewport(0, 0, window->width, window->height);
     glClearColor(window->r, window->g, window->b, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);
 
-    // Swap buffers
-    eglSwapBuffers(app.egl_display, window->egl_surface);
-    wl_surface_commit(window->surface);
+    // ---- PROOF OF LIFE -------------------------------------------------
+    // Reading pixels back is the only way to prove this function ran and
+    // actually wrote the expected colour. A log line in Process() would only
+    // prove Process() was called, not that the frame reached the screen.
+    // Gated by PRIME_PIXELS so it costs nothing when unset.
+    static int frame = 0;
+    frame++;
+    if (getenv("PRIME_PIXELS") && (frame == 20 || frame == 40)) {
+        unsigned char px[4] = {0, 0, 0, 0};
+        // Read the centre pixel: no window resize can move it off-screen.
+        glReadPixels(window->width / 2, window->height / 2, 1, 1,
+                     GL_RGBA, GL_UNSIGNED_BYTE, px);
+        // Expected = the window colour passed to create_window (0, 0.3, 0.4)
+        // scaled to 0..255 -> 0, 76, 102. Print raw so a mismatch is visible.
+        printf("[Platform] [frame %d] PIXELS %d %d %d %d (expected 0 76 102)\n",
+               frame, px[0], px[1], px[2], px[3]);
+    }
+
+    SDL_GL_SwapWindow(window->window);
 }
 
-void destroy_window(Window *window) {
+// Returns true if something asked the whole app to quit (SIGTERM/SIGINT, or the
+// window manager's quit). The caller decides what to do with that - this file
+// does not include Proto.h, so it stays engine-agnostic.
+//
+// WHY THIS MATTERS: SDL installs a SIGTERM handler by default
+// (third_party/SDL/src/events/SDL_quit.c:150) and turns the signal into
+// SDL_EVENT_QUIT (:195). If nothing reads that event the signal is swallowed and
+// the process runs forever - a `timeout 6` run once survived 4 hours that way
+// and had to be SIGKILLed.
+bool poll_events() {
+    bool quitRequested = false;
+    SDL_Event event;
+    while (SDL_PollEvent(&event)) {
+        if (event.type == SDL_EVENT_QUIT) {
+            quitRequested = true;
+        } else if (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
+            // Mark the window whose ID matches - not every window.
+            for (NativeWindow *w : gWindows) {
+                if (SDL_GetWindowID(w->window) == event.window.windowID) {
+                    w->should_close = true;
+                    break;
+                }
+            }
+        }
+    }
+    return quitRequested;
+}
+
+void destroy_window(NativeWindow *window) {
     if (!window) return;
-    if (window->egl_surface) eglDestroySurface(app.egl_display, window->egl_surface);
-    if (window->egl_window) wl_egl_window_destroy(window->egl_window);
-    if (window->decor_frame) libdecor_frame_unref(window->decor_frame);
-    if (window->surface) wl_surface_destroy(window->surface);
-    free(window);
+    for (auto it = gWindows.begin(); it != gWindows.end(); ++it) {
+        if (*it == window) { gWindows.erase(it); break; }
+    }
+    if (window->gl) SDL_GL_DestroyContext(window->gl);
+    if (window->window) SDL_DestroyWindow(window->window);
+    delete window;
 }
 
-void cleanup_wayland() {
-    if (app.egl_context) eglDestroyContext(app.egl_display, app.egl_context);
-    if (app.egl_display) eglTerminate(app.egl_display);
-    if (app.decor_context) libdecor_unref(app.decor_context);
-    if (app.compositor) wl_compositor_destroy(app.compositor);
-    if (app.registry) wl_registry_destroy(app.registry);
-    if (app.display) wl_display_disconnect(app.display);
+void cleanup_platform() {
+    SDL_Quit();
 }

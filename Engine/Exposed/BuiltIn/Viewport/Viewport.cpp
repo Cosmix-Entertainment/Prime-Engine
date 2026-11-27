@@ -1,5 +1,5 @@
 
-#include "Viewport.h"
+#include "Viewport.hpp"
 
 Viewport::Viewport() {
 
@@ -9,7 +9,7 @@ Viewport::~Viewport() {
 
 }
 
-void Viewport::update() {
+void Viewport::Process() {
 
 }
 

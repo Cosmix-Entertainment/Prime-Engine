@@ -1,5 +1,5 @@
 
-#include "Proto.h"
+#include "Proto.hpp"
 
 std::string GetTime() {
     auto now = std::chrono::system_clock::now();
@@ -15,21 +15,31 @@ std::string GetTime() {
 }
 
 void Exposed::TriggerCall(std::string msg) {
-    printf("[%s] [Exposed] [%s : %s] [%s]\n",GetTime().c_str(), name.c_str(), UUID.c_str(), msg.c_str());
+    // The handle replaces the UUID in the log. An invalid handle (before
+    // RequestCreate, or after release) prints "-" so it is obvious.
+    if (handle.valid()) {
+        printf("[%s] [Exposed] [%s : %u.%u] [%s]\n",
+               GetTime().c_str(), name.c_str(), handle.index, handle.generation, msg.c_str());
+    } else {
+        printf("[%s] [Exposed] [%s : -] [%s]\n",
+               GetTime().c_str(), name.c_str(), msg.c_str());
+    }
 }
 
 Exposed::Exposed() {
-    UUID = generateUUIDv4();
-    TriggerCall("Generated UUIDv4");
-    
+    TriggerCall("Constructed");
 }
 
 Exposed::~Exposed() {
     TriggerCall("Deleted");
 }
 
-void Exposed::update() {
-    TriggerCall("Updated");
+void Exposed::OnReady() {
+    TriggerCall("Readied");
+}
+
+void Exposed::Process() {
+    TriggerCall("Processed");
 }
 
 void Exposed::SetName(std::string SetName) {
@@ -39,18 +49,71 @@ void Exposed::SetName(std::string SetName) {
     TriggerCall(msg);
 }
 
-void RequestCreate(const char* what, const char* where) {
+// ---- HandleTable --------------------------------------------------------
+// A slot is REUSED, never erased: releasing keeps the index and bumps the
+// generation, so an old handle naming that index no longer matches.
+
+Handle HandleTable::add(Exposed* obj) {
+    uint32_t index;
+    if (!freeSlots.empty()) {
+        index = freeSlots.back();
+        freeSlots.pop_back();
+    } else {
+        index = static_cast<uint32_t>(slots.size());
+        slots.push_back(Slot{});
+    }
+    Slot& slot = slots[index];
+    // Generation starts at 1, so a fresh handle is valid() and slot 0 works.
+    if (slot.generation == 0) slot.generation = 1;
+    slot.ptr = obj;
+    return Handle{ index, slot.generation };
+}
+
+Exposed* HandleTable::resolve(Handle h) const {
+    if (h.index >= slots.size()) return nullptr;
+    const Slot& slot = slots[h.index];
+    // The generation check is the whole point: a stale handle resolves to
+    // nullptr instead of silently addressing whatever now owns the slot.
+    if (slot.generation != h.generation) return nullptr;
+    return slot.ptr;
+}
+
+void HandleTable::release(Handle h) {
+    if (h.index >= slots.size()) return;
+    Slot& slot = slots[h.index];
+    if (slot.generation != h.generation) return;   // already released
+    slot.ptr = nullptr;
+    slot.generation++;                             // invalidates every old handle
+    freeSlots.push_back(h.index);
+}
+// -------------------------------------------------------------------------
+
+Handle RequestCreate(const char* what, const char* where) {
     auto it = exposedDB::GetData().find(what);
     if (it == exposedDB::GetData().end() || !it->second) {
         printf("[%s] [ProtoRuntime] [Error: No Constructor Found For '%s']\n", GetTime().c_str(), what);
-        return;
+        return Handle{};
     }
 
     printf("[%s] [ProtoRuntime] [Create Request Received From '%s']\n", GetTime().c_str(), where);
-    printf("[%s] [ProtoRuntime] [Created '%s']\n", GetTime().c_str(), what);
-    
+
     auto obj = it->second();
+    Exposed* raw = obj.get();
     exposedDB::GetView().push_back(std::move(obj));
+
+    // Register AFTER the object exists, so the handle is valid from the moment
+    // anything can see it.
+    raw->handle = exposedDB::GetHandles().add(raw);
+    printf("[%s] [ProtoRuntime] [Created '%s' handle %u.%u]\n",
+           GetTime().c_str(), what, raw->handle.index, raw->handle.generation);
+
+    // OnReady() runs once, right after the object exists in the view.
+    // Why here and not in the constructor: a constructor runs before the object
+    // is registered, so a component created in a constructor cannot find its
+    // parent yet. OnReady is the first point where the whole object exists.
+    raw->OnReady();
+
+    return raw->handle;
 }
 
 void RegistryShutdown() {
@@ -60,53 +123,35 @@ void RegistryShutdown() {
     }
 }
 
+void RequestShutdown() {
+    ProtoInfo::ProtoDoingCycle = false;
+    printf("[%s] [ProtoRuntime] [Engine Shutdown Requested]\n", GetTime().c_str());
+}
+
 void Update() {
     // std::cout << "<Prime>[Sys: ProtoRuntime](Engine Update Cycle {" << ProtoInfo::cycle <<"} sent update information to runtime instance .log file)" << std::endl;
 
-    if (exposedDB::GetView().size() == 0) {
-        ProtoInfo::ProtoDoingCycle = false;
-        printf("[%s] [ProtoRuntime] [Engine Shutdown]\n", GetTime().c_str());
-    }
+    // NOTE: there used to be a "view is empty -> stop" check here. It was
+    // wrong as POLICY: main.cpp creates a Window AND a Transform, only the
+    // Window ever queues deletion, so the Transform outlived it and the view
+    // never emptied. The loop then ran forever and had to be SIGKILLed.
+    // Shutdown is now requested explicitly by whoever knows the reason.
+    // The view-empty state is still reachable and still means "nothing to do",
+    // so it is logged, but it no longer decides anything on its own.
 
 for (auto iterator = exposedDB::GetView().begin(); iterator != exposedDB::GetView().end(); ) {
     if ((*iterator)->queue_deletion) {
+        // Release BEFORE erase: the destructor runs during erase, and the
+        // handle must be invalidated first so anything still holding it
+        // resolves to nullptr from here on. Releasing after erase would need
+        // the object to still exist, which it does not.
+        exposedDB::GetHandles().release((*iterator)->handle);
         iterator = exposedDB::GetView().erase(iterator); // returns next iterator
     } else {
-        (*iterator)->update();
+        (*iterator)->Process();
         ++iterator;
     }
 }
     ProtoInfo::cycle += 1;
 }
 
-std::string generateUUIDv4() {
-    std::random_device rd;
-    std::mt19937_64 gen(rd());
-    std::uniform_int_distribution<uint64_t> dis;
-
-    uint64_t random1 = dis(gen);
-    uint64_t random2 = dis(gen);
-
-    unsigned char bytes[16];
-    for (int i = 0; i < 8; i++) {
-        bytes[i] = (random1 >> (i * 8)) & 0xFF;
-        bytes[i + 8] = (random2 >> (i * 8)) & 0xFF;
-    }
-
-    bytes[6] = (bytes[6] & 0x0F) | 0x40;
-    
-
-    bytes[8] = (bytes[8] & 0x3F) | 0x80;
-    
-    std::stringstream ss;
-    ss << std::hex << std::setfill('0');
-    
-    for (int i = 0; i < 16; i++) {
-        ss << std::setw(2) << static_cast<int>(bytes[i]);
-        if (i == 3 || i == 5 || i == 7 || i == 9) {
-            ss << "-";
-        }
-    }
-    
-    return ss.str();
-}

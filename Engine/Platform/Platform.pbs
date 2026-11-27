@@ -1,2 +1,2 @@
 
-include file "Linux/platform.cpp"
+Prime include file "Linux/platform.cpp"

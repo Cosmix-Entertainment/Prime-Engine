@@ -1,6 +1,16 @@
 
-include directory "third_party_libraries/glad/include"
-include file "Compiled/Glad/glad.o"
-include file "Engine/main.cpp"
+# Flags belong to a GROUP, and a group belongs to a FILE. This line applies to
+# the 'Prime' group only, so nothing set here can leak into NRI.
+# -std is per translation unit: each file is compiled on its own, so the engine
+# can be C++26 while a library in another group is C++17. The linker cannot tell
+# the difference - a .o carries no standard.
+Prime flags "-std=c++26" "-freflection"
 
-using "Engine/Engine.pbs"
+Prime include directory "third_party/glad/include"
+Prime include file "Compiled/Glad/glad.o"
+Prime include file "Engine/main.cpp"
+
+Prime using "Engine/Engine.pbs"
+Prime using "nri.pbs"
+Prime using "sdl.pbs"
+

@@ -1,0 +1,42 @@
+# ---------------------------------------------------------------------------
+# nri.pbs - NVIDIA NRI, pinned to C++17
+# ---------------------------------------------------------------------------
+# WHY THE FLAG IS HERE AND NOT IN main.pbs:
+# 'flags' applies to the group named before it, which is this file's own group
+# ("NRI"). A flag set here can never leak into the 'Prime' group, so the engine
+# stays on C++26 while NRI stays on C++17. Each file is compiled on its own with
+# its own group's flags - the linker cannot tell, because a .o carries no
+# standard.
+#
+# WHY PIN IT AT ALL:
+# NRI's CMakeLists asks for cxx_std_17. C++17 is a FLOOR, not a ceiling - NRI
+# does compile fine at C++26 too (verified). Pinning means a future compiler
+# default change cannot silently break it, and it documents the intent.
+#
+# WHY THESE FOUR SOURCES AND NOT THE OTHER FIVE:
+# NRI is a source set you select, not a library you link.
+#   Creation.cpp  - device creation + interface dispatch. Nothing works without it.
+#   Shared.cpp    - shared helpers every backend uses. REQUIRED by Creation.cpp:
+#                   without it the link fails on ReportMessage, GetFormatProps,
+#                   VKFormatToNRIFormat and DXGIFormatToNRIFormat.
+#   ImplVal.cpp   - NRI's validation layer. Keep it: it catches the silent bugs.
+#   ImplNONE.cpp  - do-nothing backend, useful for headless tests.
+# The rest are other platforms or missing a header:
+#   VK    - needs vk_mem_alloc.h, which is NOT vendored yet. Drop it in from
+#           VulkanMemoryAllocator and this becomes the Linux backend.
+#   D3D11/D3D12/Metal/WGPU - need Windows SDK / Apple Metal.hpp / webgpu headers.
+# Never list them on Linux or the compile dies on a missing header.
+#
+# .c note: none here. NRI is all .cpp, so g++ is used. If you ever add a .c file
+# to this group PBS gives it gcc automatically and strips the -std flag.
+
+NRI flags "-std=c++17" "-DNRI_ENABLE_VALIDATION_SUPPORT" "-DNRI_ENABLE_NONE_SUPPORT"
+
+NRI include directory "third_party/NRI/Include"
+NRI include directory "third_party/NRI/Source"
+NRI include directory "third_party/NRI/Source/Shared"
+
+NRI include file "third_party/NRI/Source/Creation/Creation.cpp"
+NRI include file "third_party/NRI/Source/Shared/Shared.cpp"
+NRI include file "third_party/NRI/Source/Validation/ImplVal.cpp"
+NRI include file "third_party/NRI/Source/NONE/ImplNONE.cpp"

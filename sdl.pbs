@@ -1,0 +1,28 @@
+# ---------------------------------------------------------------------------
+# sdl.pbs - SDL 3.5, statically linked from third_party/SDL
+# ---------------------------------------------------------------------------
+# SDL is C, and it is NOT compiled by this group: tools/build-sdl.sh already
+# built third_party/SDL/build-linux/libSDL3.a. We just link the archive.
+#
+# WHY A GROUP AT ALL, when nothing is compiled here:
+# the archive is a link input like any other source, and 'include file' puts it
+# on the link line. PBS.py routes a .a to the ARCHIVE list, which lands AFTER
+# every .o and BEFORE the system libraries. That order is not cosmetic:
+# a static archive only supplies symbols that are STILL UNRESOLVED when the
+# linker reaches it, so libSDL3.a must come after the engine's objects.
+#
+# WHY THE ARCHIVE AND NOT THE 575 SOURCES:
+# building SDL from source inside PBS needs three things CMake would have done
+# (see tools/build-sdl.sh): a generated SDL_build_config.h, 30 wayland-scanner
+# protocol bindings, and a curated source list with platform excludes. The
+# script does all three once; PBS links the result. Revisit if you want PBS to
+# own that too - the script's exclude list is the reference.
+#
+# WHY THERE IS NO flags LINE HERE:
+# nothing is compiled in this group, so there are no compile flags to set. If
+# you later add SDL sources directly, they are .c, so PBS gives them gcc and
+# strips any -std. A -std=c++17 pin here would apply to nothing today.
+
+SDL include directory "third_party/SDL/include"
+
+SDL include file "third_party/SDL/build-linux/libSDL3.a"

@@ -9,8 +9,8 @@ Transform::~Transform() {
 
 }
 
-void Transform::update() {
-    TriggerCall("Update");
+void Transform::Process() {
+    TriggerCall("Process");
 }
 
 PRM_RegisterClass(Transform)
