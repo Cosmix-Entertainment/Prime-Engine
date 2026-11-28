@@ -4,11 +4,11 @@
 
 Window::Window() {
     Exposed::SetName("Window");
-    newWin = create_window("sup brotha", 500, 500, 0.0f, 0.3f, 0.4f);
+    newWin = Prime::Panes::C::gI().CreateWindow(500, 500, 0.0f, 0.3f, 0.4f, "HEY BRODDA");
 };
 
 Window::~Window() {
-    destroy_window(newWin);
+    Prime::Panes::C::gI().DestroyWindow(newWin);
 };
 
 void Window::Process() {
@@ -21,7 +21,7 @@ void Window::Process() {
         RequestShutdown();
         return;                     // nothing to draw into a closing window
     }
-    render_window(newWin);
+    Prime::Panes::C::gI().RenderWindow(newWin);
 }
 
 // The macro registers under the STRING "Window", so RequestCreate("Window")

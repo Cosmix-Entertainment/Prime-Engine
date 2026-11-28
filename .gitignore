@@ -1,6 +1,13 @@
 # Prerequisites
 *.d
 
+# Run litter, not build input.
+# PBS.py writes one timestamped log per run (PBS.py:32), so 92 untracked logs
+# were landing in every commit and burying the real changes. Python also leaves
+# __pycache__ beside the script. Nothing reads either back.
+logs/
+__pycache__/
+
 # Compiled Object files
 *.slo
 *.lo
@@ -44,3 +51,25 @@
 
 # debug information files
 *.dwo
+
+# build artifacts that ARE part of the build input
+#
+# *.o and *.a above are ignored wholesale, but two of them are referenced by
+# path in the .pbs files, so a fresh clone cannot build without them:
+#
+#   bin/Glad/glad.o                         main.pbs:10
+#   third_party/SDL/build-linux/libSDL3.a   sdl.pbs:28
+#
+# Objects and the binary share ONE output root, bin/ - so bin/obj/ is ignored
+# litter while bin/Glad/glad.o is a committed input.
+#
+# The glad object is handled here. The SDL archive is NOT: third_party/SDL has
+# its own .gitignore whose `build-*/` rule beats this file (a deeper .gitignore
+# takes precedence), and an excluded DIRECTORY stops git descending into it -
+# so a negation here cannot reach the file. It lives in that file instead, and
+# negates the directory first so git will descend, then the one file.
+#
+# Both are small (149 KB and 3.9 MB). The archive matters most: rebuilding SDL
+# needs tools/build-sdl.sh (a generated config plus 30 wayland-scanner
+# protocol bindings), which is not something a clone does on its own.
+!bin/Glad/glad.o

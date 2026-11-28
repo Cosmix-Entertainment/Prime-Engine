@@ -1,0 +1,197 @@
+
+#include "Panes.hpp"
+#include <SDL3/SDL_error.h>
+#include <SDL3/SDL_hints.h>
+#include <SDL3/SDL_init.h>
+#include <SDL3/SDL_version.h>
+#include <SDL3/SDL_video.h>
+#include <string>
+
+namespace Prime::Panes {
+
+    // gWindows is a static member, so it is DECLARED in the header and must be
+    // DEFINED exactly once, here. Declaring it without this line leaves every
+    // user of it with an undefined symbol at link time.
+    std::vector<NWindow*> C::gWindows;
+
+    static std::string GetSDLVersion() {
+        // SDL3 packs the version into ONE int as major*1000000 + minor*1000 +
+        // patch, and SDL_version.h provides the extractors. SDL2 used bit
+        // shifts, so the SDL2 pattern here printed nonsense: 3005000 >> 24 is
+        // 0, giving "0.45.218" instead of "3.5.0".
+        int v = SDL_GetVersion();
+        std::string result;
+
+        result += std::to_string(SDL_VERSIONNUM_MAJOR(v)) + ".";
+        result += std::to_string(SDL_VERSIONNUM_MINOR(v)) + ".";
+        result += std::to_string(SDL_VERSIONNUM_MICRO(v));
+
+        return result;
+    }
+
+
+    bool C::Initialize() {
+        OS::IO::O::log("Panes", "Initialize", "Panes Initialize Running");
+        OS::IO::O::log("Panes", "Initialize", "SDL Version '%s'", GetSDLVersion().c_str());
+        const char *forced = getenv("PRIME_VIDEO_DRIVER");
+
+        if (forced && *forced) {
+            SDL_SetHint(SDL_HINT_VIDEO_DRIVER, forced);
+        }
+
+        if (!SDL_Init(SDL_INIT_VIDEO)) {
+            OS::IO::O::log("Panes", "Initialize", "SDL_Init failed '%s'", SDL_GetError());
+            return false;
+        }
+
+        OS::IO::O::log("Panes", "Initialize", "Video Driver '%s'", SDL_GetCurrentVideoDriver());
+        return true;
+    }
+
+    NWindow* C::CreateWindow(int width, int height, float r, float g, float b, const char *title) {
+        // Depth buffer BEFORE the window: the attribute is read at context
+        // creation, so setting it later has no effect.
+        SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
+
+        SDL_Window *sdlWindow = SDL_CreateWindow(title, width, height, SDL_WINDOW_OPENGL);
+
+        if (!sdlWindow) {
+            OS::IO::O::log("Panes", "Create Window", "SDL_CreateWindow failed '%s'", SDL_GetError());
+            return nullptr;
+        }
+
+        SDL_GLContext gl = SDL_GL_CreateContext(sdlWindow);
+        if (!gl) {
+            OS::IO::O::log("Panes", "Create Window", "SDL_GL_CreateContext failed '%s'", SDL_GetError());
+            SDL_DestroyWindow(sdlWindow);
+            return nullptr;
+        }
+        SDL_GL_MakeCurrent(sdlWindow, gl);
+
+        // glad wants void*(*)(const char*); SDL_GL_GetProcAddress returns
+        // void(*)(void). The lambda's cast bridges the two - without it
+        // gladLoadGLLoader fails.
+        if (!gladLoadGLLoader((GLADloadproc)+[](const char *n) -> void* {
+                return (void*)SDL_GL_GetProcAddress(n);
+            })) {
+            OS::IO::O::log("Panes", "Create Window", "Failed to initialize GLAD");
+            SDL_GL_DestroyContext(gl);
+            SDL_DestroyWindow(sdlWindow);
+            return nullptr;
+        }
+
+        NWindow *window = new NWindow{};
+        window->window = sdlWindow;
+        window->gl = gl;
+        window->width = width;
+        window->height = height;
+        window->r = r;
+        window->g = g;
+        window->b = b;
+        window->should_close = false;
+        window->name = title;
+        gWindows.push_back(window);
+
+        // Initial clear, so the window is never shown undefined.
+        glViewport(0, 0, width, height);
+        glClearColor(r, g, b, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        SDL_GL_SwapWindow(sdlWindow);
+
+        return window;
+    }
+
+    void C::RenderWindow(NWindow *window) {
+        if (!window || window->should_close) return;
+
+        SDL_GL_MakeCurrent(window->window, window->gl);
+
+        glViewport(0, 0, window->width, window->height);
+        glClearColor(window->r, window->g, window->b, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+
+        // ---- PROOF OF LIFE -------------------------------------------------
+        // Reading pixels back is the only way to prove this function ran and
+        // actually wrote the expected colour. A log line in Process() would only
+        // prove Process() was called, not that the frame reached the screen.
+        // Gated by PRIME_PIXELS so it costs nothing when unset.
+        //
+        // This lives HERE rather than in platform.cpp because Window now draws
+        // through Panes, so the platform's render_window never runs and its
+        // probe would have silently stopped proving anything.
+        static int frame = 0;
+        frame++;
+        if (getenv("PRIME_PIXELS") && (frame == 20 || frame == 40)) {
+            unsigned char px[4] = {0, 0, 0, 0};
+            // Read the centre pixel: no window resize can move it off-screen.
+            glReadPixels(window->width / 2, window->height / 2, 1, 1,
+                         GL_RGBA, GL_UNSIGNED_BYTE, px);
+            // Expected = the window colour passed to CreateWindow (0, 0.3, 0.4)
+            // scaled to 0..255 -> 0, 76, 102. Print raw so a mismatch is visible.
+            printf("[Panes] [frame %d] PIXELS %d %d %d %d (expected 0 76 102)\n",
+                   frame, px[0], px[1], px[2], px[3]);
+        }
+
+        SDL_GL_SwapWindow(window->window);
+    }
+
+    bool C::Poll() {
+        bool quitRequested = false;
+        SDL_Event event;
+
+        while (SDL_PollEvent(&event)) {
+            if (event.type == SDL_EVENT_QUIT) {
+                // SDL turns SIGTERM/SIGINT into this event. Without reading it
+                // the signal is swallowed and the process runs forever.
+                quitRequested = true;
+            } else if (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
+                // Mark the window whose ID matches - not every window.
+                for (NWindow *w : gWindows) {
+                    if (SDL_GetWindowID(w->window) == event.window.windowID) {
+                        w->should_close = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        return quitRequested;
+    }
+
+    void C::DestroyWindow(NWindow *window) {
+        if (!window) return;
+
+        // A pointer that is no longer in gWindows has ALREADY been torn down.
+        // That is what makes this safe to call twice, which matters at shutdown:
+        // Deinitialize() destroys every window, then the exposedDB view's static
+        // destructor runs at exit and ~Window calls this again with the same,
+        // now-freed pointer. Without this check the second call dereferenced
+        // freed memory and glibc aborted with "free(): invalid pointer".
+        bool found = false;
+        for (auto it = gWindows.begin(); it != gWindows.end(); ++it) {
+            if (*it == window) { gWindows.erase(it); found = true; break; }
+        }
+        if (!found) return;
+
+        if (window->gl) SDL_GL_DestroyContext(window->gl);
+        if (window->window) SDL_DestroyWindow(window->window);
+        delete window;
+    }
+
+    void C::Deinitialize() {
+        // Tear down every window still alive BEFORE SDL_Quit, so no GL context is
+        // destroyed after the video subsystem it belongs to has gone.
+        //
+        // Copies the list first: DestroyWindow erases from gWindows while we
+        // iterate it. Going through DestroyWindow (rather than repeating its
+        // body) means there is ONE teardown path, so the "already destroyed"
+        // guard above covers this route too.
+        std::vector<NWindow*> live = gWindows;
+        for (NWindow *w : live) {
+            DestroyWindow(w);
+        }
+
+        SDL_Quit();
+    }
+
+}

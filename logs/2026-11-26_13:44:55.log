@@ -1,6 +1,0 @@
-[01:44:55.753 PM] [Prime Build System] [INFO] [Collecting Files]
-[01:44:55.753 PM] [Prime Build System] [INFO] [Project Dir Is /home/jmcbride/Documents/GitHub/Prime-Engine]
-[01:44:55.753 PM] [Prime Build System] [INFO] [Found PBS File: /home/jmcbride/Documents/GitHub/Prime-Engine/main.pbs]
-[01:44:55.753 PM] [Prime Build System] [INFO] [Reading: main.pbs]
-[01:44:55.754 PM] [Prime Build System] [INFO] [new Compile Container 'Prime']
-[01:44:55.754 PM] [Prime Build System] [INFO] ['Prime' Including Directory /home/jmcbride/Documents/GitHub/Prime-Engine/third_party/glad/include]

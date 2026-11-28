@@ -78,10 +78,10 @@ def scan_project_dir():
     global project_dir
     project_dir = Path(__file__).parent.parent
     project_dir = project_dir.resolve()
-    output(f"Project Dir Is {str(project_dir)}")
+    # output(f"Project Dir Is {str(project_dir)}")
     for item in project_dir.iterdir():
         if item.suffix == ".pbs":
-            output(f"Found PBS File: {(str(item))}")
+            output(f"Found PBS File: {string_to_rel(str(item))}")
             output(f"Reading: {string_to_rel(str(item))}")
             reader(item)
 
@@ -106,8 +106,24 @@ def tokenize(input: str, base_dir: Path):
     global before
     global CompileContainers
     tokens: list[str] = []
-    if input == "":
+
+    # '#' starts a comment. Strip it BEFORE splitting the line, so a comment
+    # never becomes a Compile Container called '#' and its words are never
+    # matched as keywords (a comment saying "include" used to register a
+    # directory).
+    #
+    # Cutting at the first '#' also covers trailing comments, which is safe
+    # because no quoted path in a .pbs contains a '#'. If one ever does, this
+    # is where it breaks - so quote-aware stripping goes here, not in execute().
+    hash_at = input.find("#")
+    if hash_at >= 0:
+        input = input[:hash_at]
+
+    # A comment-only line leaves nothing to tokenise. Checked on the stripped
+    # remainder so an indented comment ("  # ...") is skipped too.
+    if input.strip() == "":
         return
+
     each = input.split(" ")
     for i in each:
         if before == "":
@@ -168,9 +184,9 @@ def execute(tokens: list[str], base_dir: Path):
                     # .pbs is read both by scan_project_dir() and by 'using', so
                     # without this the same -I lands twice on every command.
                     if abs_dir in CC.inc_dirs:
-                        output(f"'{inc_for}' Skipping duplicate directory {abs_dir}")
+                        output(f"'{inc_for}' Skipping duplicate directory {include_dir[1:-1]}")
                         continue
-                    output(f"'{inc_for}' Including Directory {abs_dir}")
+                    output(f"'{inc_for}' Including Directory {include_dir[1:-1]}")
                     CC.inc_dirs.append(abs_dir)
                     if abs_dir not in included_directories:
                         included_directories.append(abs_dir)
@@ -186,9 +202,9 @@ def execute(tokens: list[str], base_dir: Path):
                     # link line twice -> "multiple definition of ...". One source
                     # file is one object, whichever route reached it.
                     if abs_file in included_files:
-                        output(f"'{inc_for}' Skipping duplicate {abs_file}")
+                        output(f"'{inc_for}' Skipping duplicate {include_file[1:-1]}")
                         continue
-                    output(f"'{inc_for}' Including File {abs_file}")
+                    output(f"'{inc_for}' Including File {include_file[1:-1]}")
                     # Also record the file on its group. The flat list is still
                     # used for the link line, but compiling is per group so each
                     # file gets ITS OWN group's flags (see the build phase).
@@ -237,7 +253,16 @@ output("Building Started")
 import os
 import hashlib
 
-obj_dir = Path("Compiled/obj").resolve()
+# ONE output root. Objects and the binary both live under bin/, so a build
+# leaves exactly one directory to clean or ignore. Objects go in bin/obj/ -
+# a name that says what it holds, rather than a second top-level dir that
+# looked like a sibling of bin/ for no reason.
+#
+# mkdir with parents=True also creates bin/ itself, which matters: the link
+# writes bin/PrimeEngine and ld fails with "cannot open output file" if bin/
+# does not exist. That was a real bug before this - PBS never created it, and
+# only ever worked because a stale tracked binary kept the directory alive.
+obj_dir = Path("bin/obj").resolve()
 obj_dir.mkdir(parents=True, exist_ok=True)
 
 link_inputs = []
@@ -249,11 +274,11 @@ for each in included_files:
     # link it as-is, do not try to compile it.
     if each.suffix == ".o":
         link_inputs.append(each)
-        output(f"Linking prebuilt object {each}")
+        output(f"Linking prebuilt object {string_to_rel(each)}")
         continue
     if each.suffix == ".a":
         archives.append(each)
-        output(f"Linking prebuilt archive {each}")
+        output(f"Linking prebuilt archive {string_to_rel(each)}")
         continue
 
     CC: CompileContainer = None
@@ -270,20 +295,62 @@ for each in included_files:
         compiler = ["g++"]
         flags = CC.flags if CC else []
 
-    # .o name is a hash of the source path, so a file in any subfolder gets a
-    # unique name and two same-named files cannot collide.
-    digest = hashlib.sha1(str(each).encode()).hexdigest()[:16]
+    # .o name is a hash of the source path AND the flags and compiler. The path
+    # keeps a file in any subfolder unique, so two same-named files cannot
+    # collide. The flags are in the hash because the object depends on them:
+    # flip -O0 to -O2, or change -std, and the old object is wrong even though
+    # the source never changed. Without them in the key, a flag change rebuilt
+    # nothing (measured: 0 compiles).
+    key = str(each) + "\x00" + compiler[0] + "\x00" + " ".join(flags)
+    digest = hashlib.sha1(key.encode()).hexdigest()[:16]
     obj = obj_dir / f"{each.stem}_{digest}.o"
+    dep = obj.with_suffix(".d")
 
-    # mtime cache: skip the compile if the .o is newer than its source.
-    if obj.exists() and obj.stat().st_mtime >= each.stat().st_mtime:
+    # Cache: skip the compile only if the object is newer than the source AND
+    # newer than every header the source pulled in. The .d file is written by
+    # -MMD (see the compile command) and lists those headers.
+    #
+    # The header half matters most: before this, editing a header rebuilt
+    # nothing, the build reported success, and the binary silently kept the old
+    # code. Measured: touching Proto.hpp gave 0 compiles while five files
+    # include it.
+    stale = not obj.exists() or obj.stat().st_mtime < each.stat().st_mtime
+    if not stale and dep.exists():
+        for line in dep.read_text().splitlines():
+            # Makefile rule lines are "path:" - the last token is the header.
+            if ":" in line:
+                header = line.split(":", 1)[0].strip()
+                if header and Path(header).exists() \
+                        and obj.stat().st_mtime < Path(header).stat().st_mtime:
+                    stale = True
+                    break
+    if not stale:
         link_inputs.append(obj)
         continue
 
-    command = compiler + ["-c", str(each), "-o", str(obj)]
+    # -MMD writes a .d file listing every header this source pulled in, which
+    # the cache check above reads to know what else can make this object stale.
+    # -MP adds a phony target per header, so deleting a header does not break
+    # the next build with "no rule to make target".
+    command = compiler + ["-c", str(each), "-o", str(obj), "-MMD", "-MP", "-MF", str(dep)]
     command += flags
+    # Include dirs are GLOBAL today: the directory branch appends to
+    # included_directories as well as CC.inc_dirs, so the global list is a
+    # superset and this loop never adds anything (measured: 0 firings).
+    #
+    # It stays as a guard because the invariant is easy to break. A quoted
+    # include searches the INCLUDING file's directory first, so ImplVal.cpp
+    # finds "SharedVal.h" next door - but SharedVal.h then includes
+    # "SharedExternal.h" from ANOTHER directory, which only resolves via -I.
+    # If includes ever become per-group (the natural direction, since flags
+    # already are), the global list stops being a superset and this is what
+    # keeps a group's own files compiling.
     for d in included_directories:
         command.append(f"-I{d}")
+    if CC:
+        for d in CC.inc_dirs:
+            if d not in included_directories:
+                command.append(f"-I{d}")
 
     output(f"Compiling {each.name} ({compiler[0]}{' ' + ' '.join(flags) if flags else ''})")
     if run(command, file_name, "a") != 0:
@@ -291,6 +358,26 @@ for each in included_files:
         compile_failed = True
         continue
     link_inputs.append(obj)
+
+# Sweep orphans. The object name is a hash of path + flags, so changing a flag
+# writes a NEW object and leaves the old one behind - 13 sources ended up with
+# 26 objects after one flag flip. Delete anything in bin/obj that this build did
+# not link, so the directory always reflects the current flags and sources.
+#
+# Only bin/obj is swept: prebuilt inputs like bin/Glad/glad.o live outside it and
+# are link inputs, not build output.
+if not compile_failed:
+    # Keep BOTH the object and its .d. Only .o in this set would sweep every
+    # dependency file each build, and a missing .d makes the staleness check
+    # skip the header scan - header tracking would silently stop working.
+    wanted = set()
+    for p in link_inputs:
+        wanted.add(p.name)
+        wanted.add(p.with_suffix(".d").name)
+    for stale_file in obj_dir.iterdir():
+        if stale_file.is_file() and stale_file.name not in wanted:
+            stale_file.unlink()
+            output(f"Swept stale {stale_file.name}")
 
 # ---------------------------------------------------------------------------
 # BUILD PHASE 2 - link

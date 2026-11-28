@@ -12,7 +12,7 @@
 //      object. That is the whole reason generation exists.
 //   4. An out-of-range handle resolves to nullptr instead of reading OOB.
 
-#include "Engine/Exposed/Proto/Proto.h"
+#include "Proto.hpp"
 #include <cstdio>
 
 static int failures = 0;

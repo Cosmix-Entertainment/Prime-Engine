@@ -1,26 +1,37 @@
 
 #pragma once
 
-namespace Prime::Engine {
-    
-    struct Monorail {
+#include "../Atmosphere/Atmosphere.hpp"
+#include "../OS/IO/O/log/log.hpp"
+#include "../Panes/Panes.hpp"
+#include "../../Exposed/Proto/Proto.hpp"
+#include <chrono>
+#include <thread>
 
-        static Monorail& gI() {
-            static Monorail instance; // Initialized once, thread-safe since C++11
+
+namespace Prime::Monorail {
+    
+    struct C {
+
+        static C& gI() {
+            static C instance;
             return instance;
     }
 
-    // 2. Delete copy and move constructors/assignments to prevent duplication
-    Monorail(const Monorail&) = delete;
-    Monorail& operator=(const Monorail&) = delete;
-    Monorail(Monorail&&) = delete;
-    Monorail& operator=(Monorail&&) = delete;
 
+    C(const C&) = delete;
+    C& operator=(const C&) = delete;
+    C(C&&) = delete;
+    C& operator=(C&&) = delete;
+
+
+    bool Initialize();
+    void Deinitialize();
+    int Run();
 
     private:
-    // 3. Keep constructor and destructor private
-    Monorail() = default;
-    ~Monorail() = default;
+        C() = default;
+        ~C() = default;
 
     };
 

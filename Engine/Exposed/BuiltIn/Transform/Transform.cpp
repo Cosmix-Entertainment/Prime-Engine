@@ -1,5 +1,5 @@
 
-#include "Transform.h"
+#include "Transform.hpp"
 
 Transform::Transform() {
 
@@ -10,7 +10,7 @@ Transform::~Transform() {
 }
 
 void Transform::Process() {
-    TriggerCall("Process");
+    
 }
 
 PRM_RegisterClass(Transform)

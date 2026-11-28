@@ -1,3 +1,6 @@
 
 using "VM/VM.pbs"
 using "Monorail/Monorail.pbs"
+using "Atmosphere/Atmosphere.pbs"
+using "Panes/Panes.pbs"
+using "OS/OS.pbs"

@@ -7,10 +7,12 @@
 Prime flags "-std=c++26" "-freflection"
 
 Prime include directory "third_party/glad/include"
-Prime include file "Compiled/Glad/glad.o"
+Prime include file "bin/Glad/glad.o"
 Prime include file "Engine/main.cpp"
 
 Prime using "Engine/Engine.pbs"
 Prime using "nri.pbs"
 Prime using "sdl.pbs"
+
+
 

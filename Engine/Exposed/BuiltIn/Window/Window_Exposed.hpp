@@ -4,18 +4,18 @@
 
 #include "../../Proto/Proto.hpp"
 
-#include "../../../Platform/Linux/platform.h"
+#include "../../../Core/Panes/Panes.hpp"
 
 
 // Was TLWindow. The platform struct that used to own the name 'Window' is now
-// NativeWindow (see platform.h), so this node can finally be called what it is.
-// 'newWin' is typed NativeWindow* - a plain 'Window*' here would now mean this
-// class, not the platform struct.
+// NativeWindow, so this node can finally be called what it is.
+// 'newWin' is typed NWindow* - a plain 'Window*' here would now mean this
+// class, not the window handle.
 class Window : public Exposed {
     
     const char* name;
     private:
-        NativeWindow *newWin;
+        Prime::Panes::NWindow *newWin;
     public:
         Window();
         ~Window();

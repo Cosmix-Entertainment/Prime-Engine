@@ -39,7 +39,7 @@ void Exposed::OnReady() {
 }
 
 void Exposed::Process() {
-    TriggerCall("Processed");
+    
 }
 
 void Exposed::SetName(std::string SetName) {
