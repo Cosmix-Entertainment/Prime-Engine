@@ -4,7 +4,15 @@
 # -std is per translation unit: each file is compiled on its own, so the engine
 # can be C++26 while a library in another group is C++17. The linker cannot tell
 # the difference - a .o carries no standard.
-Prime flags "-std=c++26" "-freflection"
+#
+# NRI_ENABLE_VK_SUPPORT is the one flag that MUST be on both groups. NRI's
+# Creation.cpp builds its backend dispatch table under #if NRI_ENABLE_VK_SUPPORT,
+# so with the define only in nri.pbs, nriCreateDevice(GraphicsAPI::VK) returns
+# UNSUPPORTED even though ImplVK.cpp is linked and looks fine - a silent failure
+# with no compile error. Atmosphere is in THIS group and calls that function, so
+# the define belongs here too. It needs no Vulkan include path: the public NRI
+# headers do not gate on the define (verified).
+Prime flags "-std=c++26" "-freflection" "-DNRI_ENABLE_VK_SUPPORT"
 
 Prime include directory "third_party/glad/include"
 Prime include file "bin/Glad/glad.o"

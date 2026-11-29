@@ -12,5 +12,3 @@ Viewport::~Viewport() {
 void Viewport::Process() {
 
 }
-
-PRM_RegisterClass(Viewport)

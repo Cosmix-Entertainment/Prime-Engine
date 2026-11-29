@@ -13,6 +13,8 @@
 #include <vector>
 #include <chrono>
 
+#include <meta>
+
 class Exposed;
 
 // A Handle is how the engine refers to an object now, instead of a UUID string.
@@ -40,6 +42,10 @@ class HandleTable {
     std::vector<uint32_t> freeSlots;
 
     public:
+        
+
+
+
         Handle add(Exposed* obj);
         Exposed* resolve(Handle h) const;
         void release(Handle h);
@@ -86,6 +92,7 @@ struct exposedDB {
 
     static HandleTable& GetHandles() {
         static HandleTable table;
+        
         return table;
     }
 };

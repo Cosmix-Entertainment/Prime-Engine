@@ -1,0 +1,7 @@
+{
+  "clangd.path": "/home/jmcbride/.local/clang-p2996/bin/clangd",
+  "clangd.arguments": [
+    "--background-index",
+    "--clang-tidy=false"
+  ]
+}

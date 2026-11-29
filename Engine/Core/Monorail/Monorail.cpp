@@ -20,33 +20,29 @@ namespace Prime::Monorail {
 
     // eventually the engine Runtime will be moved in here
     int C::Run() {
-        
-        while (ProtoInfo::ProtoDoingCycle) {
+        auto& kinetic = Prime::Kinetic::C::gI();
 
-            // Events first: this is what marks a window should_close, and it is
-            // also what keeps the compositor responsive. Without it a Wayland
-            // window never repaints and the loop looks hung.
-            //
-            // A quit request (SIGTERM/SIGINT, or the WM's quit) stops the loop
-            // directly. Without this the signal was swallowed: SDL turned it into
-            // SDL_EVENT_QUIT and nothing read it, so a `timeout 6` run survived
-            // 4 hours and had to be SIGKILLed.
+        while (kinetic.Running) {
+            // Events first: marks a window should_close and keeps the compositor responsive.
             if (Prime::Panes::C::gI().Poll()) {
-                RequestShutdown();
+                kinetic.Running = false;
                 break;
             }
 
-            Update();
+            // Tick all live objects in Kinetic's tree and process queue_deletion
+            kinetic.Run();
 
             std::this_thread::sleep_for(std::chrono::milliseconds(16));
         }
-        
+
         return 0;
     }
 
+
     void C::Deinitialize() {
         OS::IO::O::log("Monorail", "Deinitialize", "Monorail Deinitialize Running");
-        RegistryShutdown();
+        Prime::Kinetic::C::gI().Deinitialize();
+        Prime::Registry::Shutdown();
         Prime::Panes::C::gI().Deinitialize();
     }
 }

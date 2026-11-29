@@ -1,12 +1,18 @@
 
 #pragma once
 
-#include "../../Proto/Proto.hpp"
+#include "../../../Core/Registry/Registry.hpp"
 
-class Transform : public Exposed {
+#include "../../../Core/Exposed/Exposed.hpp"
+
+
+PrimeExposed(Transform, Prime::Kinetic::Exposed) {
     
-    const char* name;
-
+    // NO 'const char* name' here. Exposed owns a std::string name; redeclaring
+    // it does not override, it HIDES - and the compiler says nothing. Worse now
+    // that fields are reflected: both members are named "name", so the map entry
+    // would hold whichever the reflection walked, and TriggerCall reads
+    // Exposed::name while GetProperty("name") hands back the other one.
     public:
         long double x, y, z = 0;
         Transform();

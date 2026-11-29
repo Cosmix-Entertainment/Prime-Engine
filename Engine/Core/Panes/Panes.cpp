@@ -106,6 +106,9 @@ namespace Prime::Panes {
 
         SDL_GL_MakeCurrent(window->window, window->gl);
 
+        SDL_Window* sdlWindow = window->window;
+        SDL_SetWindowTitle(sdlWindow, window->name.c_str());
+
         glViewport(0, 0, window->width, window->height);
         glClearColor(window->r, window->g, window->b, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT);

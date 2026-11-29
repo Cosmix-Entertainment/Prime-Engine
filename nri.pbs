@@ -21,22 +21,41 @@
 #                   VKFormatToNRIFormat and DXGIFormatToNRIFormat.
 #   ImplVal.cpp   - NRI's validation layer. Keep it: it catches the silent bugs.
 #   ImplNONE.cpp  - do-nothing backend, useful for headless tests.
-# The rest are other platforms or missing a header:
-#   VK    - needs vk_mem_alloc.h, which is NOT vendored yet. Drop it in from
-#           VulkanMemoryAllocator and this becomes the Linux backend.
+# The rest are other platforms:
 #   D3D11/D3D12/Metal/WGPU - need Windows SDK / Apple Metal.hpp / webgpu headers.
 # Never list them on Linux or the compile dies on a missing header.
+#
+# THE VK BACKEND IS NOW COMPILED IN. Two vendored dependencies make it possible,
+# and BOTH are required - NRI's own CMakeLists pins exactly these:
+#
+#   third_party/VMA/vk_mem_alloc.h                  VMA 3.5.0, commit 0f1a757
+#   third_party/Vulkan-Headers/include/             Vulkan-Headers v1.4.368
+#
+# They are pinned for a reason, verified by compiling ImplVK.cpp against the
+# alternatives: VMA 3.3.0 (the copies in UE 5.8 and Galaxy-Engine) fails on
+# BufferVK.hpp:142 because VmaAllocationCreateInfo has no "minAlignment"; and
+# VMA 3.5.0 alone still fails on DeviceVK.hpp:598 because
+# VK_KHR_EXTENDED_FLAGS_EXTENSION_NAME arrived in header 368, while the system
+# headers here are 341. Both together compile clean.
+#
+# NRI_ENABLE_VK_SUPPORT ALSO HAS TO BE ON THE 'Prime' GROUP (main.pbs). Creation.cpp
+# builds its backend dispatch table under #if NRI_ENABLE_VK_SUPPORT, so with the
+# define only here, nriCreateDevice(GraphicsAPI::VK) returns UNSUPPORTED even
+# though ImplVK.cpp is linked and looks fine. That is the silent-failure shape.
 #
 # .c note: none here. NRI is all .cpp, so g++ is used. If you ever add a .c file
 # to this group PBS gives it gcc automatically and strips the -std flag.
 
-NRI flags "-std=c++17" "-DNRI_ENABLE_VALIDATION_SUPPORT" "-DNRI_ENABLE_NONE_SUPPORT"
+NRI flags "-std=c++17" "-DNRI_ENABLE_VALIDATION_SUPPORT" "-DNRI_ENABLE_NONE_SUPPORT" "-DNRI_ENABLE_VK_SUPPORT"
 
 NRI include directory "third_party/NRI/Include"
 NRI include directory "third_party/NRI/Source"
 NRI include directory "third_party/NRI/Source/Shared"
+NRI include directory "third_party/VMA"
+NRI include directory "third_party/Vulkan-Headers/include"
 
 NRI include file "third_party/NRI/Source/Creation/Creation.cpp"
 NRI include file "third_party/NRI/Source/Shared/Shared.cpp"
 NRI include file "third_party/NRI/Source/Validation/ImplVal.cpp"
 NRI include file "third_party/NRI/Source/NONE/ImplNONE.cpp"
+NRI include file "third_party/NRI/Source/VK/ImplVK.cpp"

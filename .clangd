@@ -1,0 +1,11 @@
+CompileFlags:
+  Add:
+    - -std=c++26
+    - -freflection-latest
+    - -nostdinc++
+    - -isystem/home/jmcbride/.local/clang-p2996/include/x86_64-unknown-linux-gnu/c++/v1
+    - -isystem/home/jmcbride/.local/clang-p2996/include/c++/v1
+  Remove:
+    - -freflection
+    - -fcontracts
+    - -stdlib=*

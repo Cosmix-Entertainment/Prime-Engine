@@ -12,5 +12,3 @@ Transform::~Transform() {
 void Transform::Process() {
     
 }
-
-PRM_RegisterClass(Transform)

@@ -1,22 +1,23 @@
 
 #pragma once
 
-
-#include "../../Proto/Proto.hpp"
-
 #include "../../../Core/Panes/Panes.hpp"
+
+#include "../../../Core/Registry/Registry.hpp"
+
+#include "../../../Core/Exposed/Exposed.hpp"
 
 
 // Was TLWindow. The platform struct that used to own the name 'Window' is now
 // NativeWindow, so this node can finally be called what it is.
 // 'newWin' is typed NWindow* - a plain 'Window*' here would now mean this
 // class, not the window handle.
-class Window : public Exposed {
+PrimeExposed(Window, Prime::Kinetic::Exposed) {
     
-    const char* name;
     private:
         Prime::Panes::NWindow *newWin;
     public:
+        std::string Title;
         Window();
         ~Window();
         // Process(), not update(): Exposed declares virtual Process() and

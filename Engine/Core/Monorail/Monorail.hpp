@@ -4,7 +4,9 @@
 #include "../Atmosphere/Atmosphere.hpp"
 #include "../OS/IO/O/log/log.hpp"
 #include "../Panes/Panes.hpp"
-#include "../../Exposed/Proto/Proto.hpp"
+#include "../Registry/Registry.hpp"
+#include "../Kinetic/Kinetic.hpp"
+
 #include <chrono>
 #include <thread>
 

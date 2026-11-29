@@ -6,7 +6,7 @@
 # were landing in every commit and burying the real changes. Python also leaves
 # __pycache__ beside the script. Nothing reads either back.
 logs/
-__pycache__/
+__pycache__/ 
 
 # Compiled Object files
 *.slo
