@@ -3,6 +3,11 @@
 #include <cstdint>
 #include <cinttypes>
 #include <cstdlib>
+// For reading the compiled SPIR-V into memory.
+#include <fstream>
+#include <vector>
+// For SDL_GetWindowSize, used to rebuild a stale swapchain at the real size.
+#include <SDL3/SDL_video.h>
 
 namespace Prime::Atmosphere {
 
@@ -260,24 +265,129 @@ namespace Prime::Atmosphere {
         // The host fence that tells us when the GPU has finished a frame.
         // initialValue 0 makes it a normal (non-swapchain) fence: it is waited
         // on with an increasing value, not signalled as a binary semaphore.
-        nri::FenceDesc frameFenceDesc = {};
-        if (core.CreateFence(*device, frameFenceDesc, s.frameFence) != nri::Result::SUCCESS) {
-            OS::IO::O::log("Atmosphere", "CreateSwapChain", "frame fence failed");
-            core.DestroyCommandBuffer(s.commandBuffer);
-            core.DestroyCommandAllocator(s.commandAllocator);
-            swapChainApi.DestroySwapChain(s.swapChain);
-            core.DestroyFence(s.acquireSemaphore);
-            core.DestroyFence(s.releaseSemaphore);
-            s.commandBuffer = nullptr;
-            s.commandAllocator = nullptr;
-            s.acquireSemaphore = s.releaseSemaphore = nullptr;
-            s.swapChain = nullptr;
-            return false;
+        //
+        // ONLY IF ABSENT. A rebuild calls this again, and re-creating the fence
+        // restarts it at 0 while frameValue is already 1 - so the next Wait
+        // targets a value that never arrives and times out. Keeping the existing
+        // fence across rebuilds keeps the two in step; frameValue only resets
+        // when the fence is genuinely new.
+        if (!s.frameFence) {
+            nri::FenceDesc frameFenceDesc = {};
+            if (core.CreateFence(*device, frameFenceDesc, s.frameFence) != nri::Result::SUCCESS) {
+                OS::IO::O::log("Atmosphere", "CreateSwapChain", "frame fence failed");
+                core.DestroyCommandBuffer(s.commandBuffer);
+                core.DestroyCommandAllocator(s.commandAllocator);
+                swapChainApi.DestroySwapChain(s.swapChain);
+                core.DestroyFence(s.acquireSemaphore);
+                core.DestroyFence(s.releaseSemaphore);
+                s.commandBuffer = nullptr;
+                s.commandAllocator = nullptr;
+                s.acquireSemaphore = s.releaseSemaphore = nullptr;
+                s.swapChain = nullptr;
+                return false;
+            }
+            s.frameValue = 0;
         }
 
         s.width = width;
         s.height = height;
         OS::IO::O::log("Atmosphere", "CreateSwapChain", "Swapchain %ux%u", width, height);
+        return true;
+    }
+
+    bool C::CreateTrianglePipeline(Surface& s, const nri::Texture* image) {
+        // The attachment format is the swapchain image's own format, read back
+        // from the device rather than assumed: a pipeline whose colour
+        // attachment format does not match is rejected outright.
+        nri::Format format = core.GetTextureDesc(*image).format;
+
+        // Slang-compiled SPIR-V, read as raw bytes. Binary mode matters on
+        // Windows; harmless here, and correct either way.
+        std::ifstream file("Engine/Core/Atmosphere/Shaders/triangle.spv",
+                           std::ios::binary | std::ios::ate);
+        if (!file) {
+            OS::IO::O::log("Atmosphere", "CreateTrianglePipeline", "cannot open triangle.spv");
+            return false;
+        }
+        std::streamsize size = file.tellg();
+        file.seekg(0, std::ios::beg);
+        std::vector<char> code((size_t)size);
+        if (!file.read(code.data(), size)) {
+            OS::IO::O::log("Atmosphere", "CreateTrianglePipeline", "cannot read triangle.spv");
+            return false;
+        }
+
+        // An empty pipeline layout: no uniforms, no descriptors, no bindings.
+        // The shader only needs SV_VertexID, which needs nothing bound.
+        nri::PipelineLayoutDesc layoutDesc = {};
+        layoutDesc.shaderStages = nri::StageBits::VERTEX_SHADER | nri::StageBits::FRAGMENT_SHADER;
+        if (core.CreatePipelineLayout(*device, layoutDesc, s.pipelineLayout) != nri::Result::SUCCESS) {
+            OS::IO::O::log("Atmosphere", "CreateTrianglePipeline", "CreatePipelineLayout failed");
+            return false;
+        }
+
+        nri::ShaderDesc shaders[2] = {};
+        shaders[0].stage = nri::StageBits::VERTEX_SHADER;
+        shaders[0].bytecode = code.data();
+        shaders[0].size = (uint64_t)code.size();
+        // Slang names the entry points; NRI's default is "main", so both are
+        // given explicitly or the pipeline would look for a function that is
+        // not there.
+        shaders[0].entryPointName = "vsMain";
+
+        shaders[1].stage = nri::StageBits::FRAGMENT_SHADER;
+        shaders[1].bytecode = code.data();
+        shaders[1].size = (uint64_t)code.size();
+        shaders[1].entryPointName = "fsMain";
+
+        // No vertexInput: positions come from SV_VertexID, so no layout and no
+        // buffer. A null here is what keeps this the smallest possible pipeline.
+        nri::InputAssemblyDesc inputAssembly = {};
+        inputAssembly.topology = nri::Topology::TRIANGLE_LIST;
+        inputAssembly.primitiveRestart = nri::PrimitiveRestart::DISABLED;
+
+        nri::RasterizationDesc rasterization = {};
+        rasterization.fillMode = nri::FillMode::SOLID;
+        // Nothing is culled: the triangle's winding should not be able to make
+        // the very first draw invisible if it is wrong.
+        rasterization.cullMode = nri::CullMode::NONE;
+        rasterization.frontCounterClockwise = true;
+
+        // One sample, no MSAA.
+        nri::MultisampleDesc multisample = {};
+        multisample.sampleNum = 1;
+        multisample.sampleMask = nri::ALL;
+
+        nri::ColorAttachmentDesc colour = {};
+        colour.format = format;
+        colour.colorWriteMask = nri::ColorWriteBits::RGBA;
+        colour.blendEnabled = false;
+
+        nri::OutputMergerDesc outputMerger = {};
+        outputMerger.colors = &colour;
+        outputMerger.colorNum = 1;
+        // No depth attachment yet: this draw does not test depth.
+        outputMerger.depthStencilFormat = nri::Format::UNKNOWN;
+
+        nri::GraphicsPipelineDesc desc = {};
+        desc.pipelineLayout = s.pipelineLayout;
+        desc.vertexInput = nullptr;
+        desc.inputAssembly = inputAssembly;
+        desc.rasterization = rasterization;
+        desc.multisample = &multisample;
+        desc.outputMerger = outputMerger;
+        desc.shaders = shaders;
+        desc.shaderNum = 2;
+
+        nri::Result result = core.CreateGraphicsPipeline(*device, desc, s.trianglePipeline);
+        if (result != nri::Result::SUCCESS) {
+            OS::IO::O::log("Atmosphere", "CreateTrianglePipeline", "CreateGraphicsPipeline failed ('%d')", (int)result);
+            core.DestroyPipelineLayout(s.pipelineLayout);
+            s.pipelineLayout = nullptr;
+            return false;
+        }
+
+        OS::IO::O::log("Atmosphere", "CreateTrianglePipeline", "Triangle pipeline ready (format %d)", (int)format);
         return true;
     }
 
@@ -295,9 +405,14 @@ namespace Prime::Atmosphere {
         }
 
         Surface& s = surfaces[window];
-        // Record the clear colour BEFORE CreateSwapChain so a failed create
-        // leaves nothing half-set.
+        // Record the clear colour and the native handle BEFORE CreateSwapChain
+        // so a failed create leaves nothing half-set, and so a later rebuild has
+        // what it needs.
         s.r = r; s.g = g; s.b = b;
+        s.nativeDisplay = display;
+        s.nativeSurface = surface;
+        s.nativeWindow = x11Window;
+        s.nativeKind = kind;
         if (!CreateSwapChain(s, display, surface, x11Window, kind, width, height)) {
             surfaces.erase(window);
             return false;
@@ -328,11 +443,72 @@ namespace Prime::Atmosphere {
         if (s.commandAllocator) core.DestroyCommandAllocator(s.commandAllocator);
         if (s.frameFence) core.DestroyFence(s.frameFence);
 
+        // The pipeline, and the layout it was made from: a pipeline holds a
+        // reference to its layout, so the pipeline goes first.
+        if (s.trianglePipeline) core.DestroyPipeline(s.trianglePipeline);
+        if (s.pipelineLayout) core.DestroyPipelineLayout(s.pipelineLayout);
+
         // Swapchain before its semaphores: the semaphores are what it signals.
         if (s.swapChain) swapChainApi.DestroySwapChain(s.swapChain);
         if (s.acquireSemaphore) core.DestroyFence(s.acquireSemaphore);
         if (s.releaseSemaphore) core.DestroyFence(s.releaseSemaphore);
         surfaces.erase(it);
+    }
+
+    // -----------------------------------------------------------------------
+    // Rebuild a stale swapchain, in place.
+    //
+    // WHY THIS EXISTS: OUT_OF_DATE is not a one-off hiccup to skip a frame over.
+    // Once the window manager applies a size change, the surface stays
+    // incompatible and EVERY acquire returns OUT_OF_DATE - so a caller that just
+    // returns false gets a permanently black window with no error anywhere.
+    // Measured: present -2 on frame 2, then acquire -2 on every frame after,
+    // forever.
+    //
+    // The swapchain, its views and its semaphores are all bound to the old size,
+    // so they go first; the command buffer and the pipeline survive, because
+    // neither is size-bound. The new size comes from SDL, not from s.width,
+    // because s.width is what we ASKED for and the surface is what we got.
+    // -----------------------------------------------------------------------
+    bool C::RebuildSwapChain(Surface& s, void* window) {
+        // Nothing may be in flight while the images are freed.
+        core.QueueWaitIdle(queue);
+
+        for (nri::Descriptor*& view : s.imageViews) {
+            if (view) core.DestroyDescriptor(view);
+            view = nullptr;
+        }
+        if (s.swapChain) swapChainApi.DestroySwapChain(s.swapChain);
+        if (s.acquireSemaphore) core.DestroyFence(s.acquireSemaphore);
+        if (s.releaseSemaphore) core.DestroyFence(s.releaseSemaphore);
+        s.swapChain = nullptr;
+        s.acquireSemaphore = s.releaseSemaphore = nullptr;
+
+        int width = 0, height = 0;
+        SDL_GetWindowSize((SDL_Window*)window, &width, &height);
+        if (width <= 0 || height <= 0) {
+            // Minimised: zero extent cannot make a swapchain. Try again next
+            // frame - the surface is still out of date, so nothing is lost.
+            return false;
+        }
+
+        if (!CreateSwapChain(s, s.nativeDisplay, s.nativeSurface,
+                             s.nativeWindow, s.nativeKind,
+                             (uint32_t)width, (uint32_t)height)) {
+            OS::IO::O::log("Atmosphere", "RebuildSwapChain", "rebuild failed at %dx%d", width, height);
+            return false;
+        }
+
+        // The pipeline was built against the OLD format. The format does not
+        // change with size, but it is cheap to be certain rather than assume.
+        if (s.pipelineLayout) core.DestroyPipelineLayout(s.pipelineLayout);
+        if (s.trianglePipeline) core.DestroyPipeline(s.trianglePipeline);
+        s.pipelineLayout = nullptr;
+        s.trianglePipeline = nullptr;
+        s.pipelineTried = false;
+
+        OS::IO::O::log("Atmosphere", "RebuildSwapChain", "Rebuilt at %dx%d", width, height);
+        return true;
     }
 
     // -----------------------------------------------------------------------
@@ -351,6 +527,22 @@ namespace Prime::Atmosphere {
         if (it == surfaces.end()) return false;
         Surface& s = it->second;
 
+        // ---- follow the window size ----------------------------------------
+        // The surface does NOT always report OUT_OF_DATE for a size change. It
+        // didn't here: the window became 2560x1440 while the swapchain stayed
+        // 500x500 and every acquire kept returning SUCCESS, so the image was
+        // simply the wrong size and nothing rebuilt it. Checking the window
+        // directly is what makes the swapchain track the window.
+        //
+        // SDL_GetWindowSizeInPixels, not SDL_GetWindowSize: pixels are what the
+        // swapchain is measured in, and the two differ on a scaled display.
+        int winW = 0, winH = 0;
+        SDL_GetWindowSizeInPixels((SDL_Window*)window, &winW, &winH);
+        if (winW > 0 && winH > 0 && ((uint32_t)winW != s.width || (uint32_t)winH != s.height)) {
+            RebuildSwapChain(s, window);
+            return false;               // fresh size, draw it next frame
+        }
+
         // Wait for the PREVIOUS frame before touching the command buffer: the
         // GPU may still be reading it. The fence starts at 0, so the first frame
         // returns immediately.
@@ -364,7 +556,13 @@ namespace Prime::Atmosphere {
         // Neither is fatal, which is why this returns false instead of throwing.
         uint32_t textureIndex = 0;
         nri::Result acquire = swapChainApi.AcquireNextTexture(*s.swapChain, *s.acquireSemaphore, textureIndex);
-        if (acquire == nri::Result::OUT_OF_DATE || acquire == nri::Result::NOT_READY) return false;
+        // OUT_OF_DATE means the surface changed size and the swapchain must be
+        // rebuilt; NOT_READY means try again next frame. Neither is fatal.
+        if (acquire == nri::Result::OUT_OF_DATE) {
+            RebuildSwapChain(s, window);
+            return false;
+        }
+        if (acquire == nri::Result::NOT_READY) return false;
         if (acquire != nri::Result::SUCCESS) {
             OS::IO::O::log("Atmosphere", "PresentWindow", "AcquireNextTexture failed ('%d')", (int)acquire);
             return false;
@@ -374,11 +572,11 @@ namespace Prime::Atmosphere {
         // textures. Make one per image, once, and keep it - creating a view per
         // frame would be wasted work.
         if (textureIndex >= 8) return false;
-        if (!s.imageViews[textureIndex]) {
-            uint32_t textureNum = 0;
-            const nri::Texture* const* textures = swapChainApi.GetSwapChainTextures(*s.swapChain, textureNum);
-            if (textureIndex >= textureNum) return false;
+        uint32_t textureNum = 0;
+        const nri::Texture* const* textures = swapChainApi.GetSwapChainTextures(*s.swapChain, textureNum);
+        if (textureIndex >= textureNum) return false;
 
+        if (!s.imageViews[textureIndex]) {
             nri::TextureViewDesc viewDesc = {};
             viewDesc.texture = textures[textureIndex];
             viewDesc.type = nri::TextureView::COLOR_ATTACHMENT;
@@ -390,6 +588,15 @@ namespace Prime::Atmosphere {
                 s.imageViews[textureIndex] = nullptr;
                 return false;
             }
+        }
+
+        // The pipeline is built once, on the first frame that got this far -
+        // by now an image exists, so its format is known. pipelineTried makes
+        // it one attempt: a failure is not retried every frame, and the clear
+        // still presents without a triangle.
+        if (!s.pipelineTried) {
+            s.pipelineTried = true;
+            CreateTrianglePipeline(s, textures[textureIndex]);
         }
 
         // ---- record the clear ---------------------------------------------
@@ -410,6 +617,59 @@ namespace Prime::Atmosphere {
         rendering.colors = &colour;
         rendering.colorNum = 1;
         core.CmdBeginRendering(*s.commandBuffer, rendering);
+
+        // The draw itself, inside the rendering scope so it lands in this
+        // attachment. Three vertices, no buffer, no index - the vertex shader
+        // makes the triangle from SV_VertexID alone.
+        if (s.trianglePipeline) {
+            core.CmdSetPipeline(*s.commandBuffer, *s.trianglePipeline);
+
+            // ---- viewport and scissor -------------------------------------
+            // A pipeline carries NO viewport: both are dynamic state, and with
+            // none set the rasteriser has an empty viewport and clips every
+            // pixel. This was why the first triangle drew nothing at all - the
+            // frame stayed the bare clear colour, with no error anywhere.
+            //
+            // SIZE COMES FROM THE IMAGE, NOT s.width/s.height. The two differ:
+            // NRI overrides the requested extent with the surface's
+            // currentExtent (SwapChainVK.hpp:321), and at attach time the X11
+            // window was still 500x500 because SDL_SetWindowSize had only just
+            // been called and the window manager had not applied it yet. So the
+            // images are 500x500 while s.width is 2560x1440, and a viewport of
+            // s.width put the triangle at pixel 1280,720 - outside the image,
+            // clipped entirely. Measured: img0=500x500 s=2560x1440.
+            //
+            // originBottomLeft is FALSE, which makes NRI flip the viewport for
+            // us (CommandBufferVK.hpp:1547: "Origin top-left requires flipping",
+            // out.height = -in.height). Vulkan's clip space is Y-DOWN; the
+            // engine is right-handed and Y-UP (math.hpp:162). With the flip,
+            // clip Y = +1 lands at the top of the image, which is what the
+            // shader's corner comments assume.
+            //
+            // MEASURED with `true`: the red apex (clip y = -0.7, commented
+            // "bottom") appeared at the TOP of the image - the picture was
+            // upside down. The flip is what makes the comments true.
+            nri::TextureDesc imageDesc = core.GetTextureDesc(*textures[textureIndex]);
+
+            nri::Viewport viewport = {};
+            viewport.width = (float)imageDesc.width;
+            viewport.height = (float)imageDesc.height;
+            viewport.depthMin = 0.0f;
+            viewport.depthMax = 1.0f;
+            viewport.originBottomLeft = false;
+            core.CmdSetViewports(*s.commandBuffer, &viewport, 1);
+
+            nri::Rect scissor = {};
+            scissor.width = imageDesc.width;
+            scissor.height = imageDesc.height;
+            core.CmdSetScissors(*s.commandBuffer, &scissor, 1);
+
+            nri::DrawDesc draw = {};
+            draw.vertexNum = 3;
+            draw.instanceNum = 1;
+            core.CmdDraw(*s.commandBuffer, draw);
+        }
+
         core.CmdEndRendering(*s.commandBuffer);
 
         if (core.EndCommandBuffer(*s.commandBuffer) != nri::Result::SUCCESS) {
@@ -444,7 +704,14 @@ namespace Prime::Atmosphere {
 
         // Present that image. presentId 0 = untracked presentation.
         nri::Result present = swapChainApi.QueuePresent(*s.swapChain, *s.releaseSemaphore, 0);
-        if (present == nri::Result::OUT_OF_DATE || present == nri::Result::NOT_READY) return false;
+        // OUT_OF_DATE here means the surface went stale between the acquire and
+        // the present. The frame is already submitted and the acquire semaphore
+        // consumed, so a rebuild (which waits the queue idle) is safe.
+        if (present == nri::Result::OUT_OF_DATE) {
+            RebuildSwapChain(s, window);
+            return false;
+        }
+        if (present == nri::Result::NOT_READY) return false;
         if (present != nri::Result::SUCCESS) {
             OS::IO::O::log("Atmosphere", "PresentWindow", "QueuePresent failed ('%d')", (int)present);
             return false;

@@ -3,13 +3,23 @@
 
 // For the swapchain: the window is what hands Atmosphere its native handle.
 #include "../../../Core/Atmosphere/Atmosphere.hpp"
+#include <SDL3/SDL_video.h>
 
 
 Window::Window() {
     name = "Window";
-    newWin = Prime::Panes::C::gI().CreateWindow(500, 500, 0.0f, 0.3f, 0.4f, "HEY BRODDA");
+    newWin = Prime::Panes::C::gI().CreateWindow(width, height, 0.0f, 0.3f, 0.4f, "HEY BRODDA");
     // The swapchain is attached on the first Process(), not here - see Process.
 };
+
+bool Window::GetFullSceen() {
+    return FullScreen;
+}
+
+void Window::SetFullScreen(bool val) {
+    FullScreen = val;
+    SDL_SetWindowFullscreen(newWin->window, FullScreen);
+}
 
 Window::~Window() {
     // Detach BEFORE DestroyWindow: the swapchain is built on the window's
@@ -26,9 +36,23 @@ Prime::Panes::NWindow Window::RetrieveNative() {
     return *newWin;
 }
 
+void Window::SetSize(int newWidth, int newHeight) {
+    // The parameters used to be named width/height, which SHADOW the Window's
+    // own members of the same name - so only newWin->width was set and the
+    // Window's own width stayed 500. Process() resizes SDL from the Window's
+    // members every frame, so it snapped the window back to 500x500 while the
+    // swapchain stayed 2560x1440: the triangle drew at the image centre, well
+    // outside the visible area. Renaming makes the shadowing impossible.
+    width = newWidth;
+    height = newHeight;
+    newWin->width = newWidth;
+    newWin->height = newHeight;
+    SDL_SetWindowSize(newWin->window, newWidth, newHeight);
+}
+
 void Window::Process() {
     newWin->name = Title;
-
+    
     if (newWin->should_close) {
         // POLICY: the window knows the reason to stop, so it asks. The engine
         // loop only reads the flag, so adding another reason later (a quit

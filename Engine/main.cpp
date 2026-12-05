@@ -10,15 +10,14 @@ int main() {
     if (!monorail) {return 1;}
 
     auto window = Prime::Kinetic::C::gI().Create("Window");
-    auto window2 = Prime::Kinetic::C::gI().Create("Window");
+
     Prime::Kinetic::C::gI().Create("Transform3D");
     
     if (Prime::Kinetic::Exposed* win = Prime::Kinetic::C::gI().GetHandles().resolve(window)) {
-        win->SetProperty("Title", std::string("Engine"));
-    }
-
-    if (Prime::Kinetic::Exposed* win = Prime::Kinetic::C::gI().GetHandles().resolve(window2)) {
-        win->SetProperty("Title", std::string("Settings"));
+        win->SetProperty("Title", std::string("Viewport"));
+        win->Call("SetSize", 2560, 1440);
+        win->Call("SetFullScreen", true);
+        
     }
 
 

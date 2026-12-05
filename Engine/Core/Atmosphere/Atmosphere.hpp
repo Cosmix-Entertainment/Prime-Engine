@@ -83,6 +83,17 @@ namespace Prime::Atmosphere {
             nri::Fence* releaseSemaphore = nullptr;
             uint32_t width = 0, height = 0;
 
+            // The native handle, kept so a stale swapchain can be REBUILT.
+            // OUT_OF_DATE is not a one-off: once the window manager applies the
+            // size SDL asked for, the swapchain is out of date on EVERY frame
+            // until it is recreated, so the handles have to survive the create
+            // call. Measured: present result -2 on frame 2, then acquire -2 for
+            // every frame after, with nothing ever rebuilding.
+            void* nativeDisplay = nullptr;
+            void* nativeSurface = nullptr;
+            uint64_t nativeWindow = 0;
+            int nativeKind = 0;
+
             // The colour this window is cleared to each frame. Stored at attach
             // time so the clear does not have to reach back into Panes.
             float r = 0.0f, g = 0.0f, b = 0.0f;
@@ -107,6 +118,14 @@ namespace Prime::Atmosphere {
             // Frames that actually reached the compositor. Only used by the
             // PRIME_PIXELS proof, so it is not a frame counter for rendering.
             unsigned long long presented = 0;
+
+            // The triangle pipeline, built once per window against THIS
+            // window's swapchain format. A pipeline is format-bound: a colour
+            // attachment of the wrong format is rejected, so it cannot be
+            // shared between windows that might have different formats.
+            nri::PipelineLayout* pipelineLayout = nullptr;
+            nri::Pipeline* trianglePipeline = nullptr;
+            bool pipelineTried = false;   // one attempt, success or not
         };
         std::unordered_map<void*, Surface> surfaces;
 
@@ -115,6 +134,17 @@ namespace Prime::Atmosphere {
 
         bool CreateSwapChain(Surface& s, void* display, void* surface,
                              uint64_t x11Window, int kind, uint32_t width, uint32_t height);
+
+        // Builds the triangle pipeline against the format of one swapchain
+        // image. Called once, lazily, from PresentWindow - a pipeline needs the
+        // format, and the format only exists once a swapchain image does.
+        bool CreateTrianglePipeline(Surface& s, const nri::Texture* image);
+
+        // Rebuilds a stale swapchain. OUT_OF_DATE is not a one-off: once the
+        // window manager applies a size change, EVERY frame is out of date until
+        // the swapchain is recreated, so without this the window goes black and
+        // never comes back. window is the SDL window, which is also the map key.
+        bool RebuildSwapChain(Surface& s, void* window);
     };
 
 }
