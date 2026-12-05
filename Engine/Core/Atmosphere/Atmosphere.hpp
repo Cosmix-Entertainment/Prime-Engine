@@ -6,6 +6,7 @@
 #include "../../../third_party/NRI/Include/Extensions/NRISwapChain.h"
 #include "../../../third_party/NRI/Include/Extensions/NRIHelper.h"
 #include <cstdint>
+#include <unordered_map>
 #include "../OS/IO/O/log/log.hpp"
 
 namespace Prime::Atmosphere {
@@ -21,13 +22,37 @@ namespace Prime::Atmosphere {
     C(const C&) = delete;
     C& operator=(const C&) = delete;
     C(C&&) = delete;
-    C& operator=(const C&&) = delete;
+    C& operator=(C&&) = delete;
 
 
     
 
     bool Initialize();
     void Deinitialize();
+
+    // The device other subsystems draw through. nullptr until Initialize has
+    // succeeded, so a caller checks before using it.
+    nri::Device* GetDevice() const { return device; }
+
+    // ---- presentation ---------------------------------------------------
+    // WHY SEPARATE FROM Initialize: Initialize runs BEFORE Panes, so at that
+    // point no window exists and no surface can be made. A window is handed in
+    // later, once it does.
+    //
+    // kind: 0 = wayland (display + surface), 1 = xlib (display + window XID).
+    // Raw pointers, because SDL already resolved them - see Panes.hpp.
+    // r,g,b is the colour the frame is cleared to. It lives here rather than
+    // being read back from the window each frame so the clear has no dependency
+    // on Panes once attached.
+    bool AttachWindow(void* window, void* display, void* surface,
+                      uint64_t x11Window, int kind, uint32_t width, uint32_t height,
+                      float r, float g, float b);
+    void DetachWindow(void* window);
+
+    // One frame on that window: acquire a swapchain image and present it.
+    // Returns false on OUT_OF_DATE (resize) or NOT_READY, which the caller
+    // handles by retrying rather than treating as fatal.
+    bool PresentWindow(void* window);
 
     private:
         static const uint32_t aDescriptionCount = 8;
@@ -37,8 +62,59 @@ namespace Prime::Atmosphere {
 
         uint32_t chosenAdapter = UINT32_MAX;
 
-        bool Enumerate();
+        // Owned here and destroyed in Deinitialize. Without this member a
+        // successful run leaked the whole device.
+        nri::Device* device = nullptr;
 
+        // Interfaces NRI hands out once the device exists. Fetched once, in
+        // CreateDevice, and reused - nriGetInterface is not free.
+        nri::CoreInterface core{};
+        nri::SwapChainInterface swapChainApi{};
+
+        // The GRAPHICS queue the swapchain presents on. Owned by the device,
+        // so not destroyed here.
+        nri::Queue* queue = nullptr;
+
+        // One swapchain per window. Keyed by the SDL window pointer the caller
+        // holds, because that is what it has to hand back.
+        struct Surface {
+            nri::SwapChain* swapChain = nullptr;
+            nri::Fence* acquireSemaphore = nullptr;
+            nri::Fence* releaseSemaphore = nullptr;
+            uint32_t width = 0, height = 0;
+
+            // The colour this window is cleared to each frame. Stored at attach
+            // time so the clear does not have to reach back into Panes.
+            float r = 0.0f, g = 0.0f, b = 0.0f;
+
+            // Recording a frame needs somewhere to record it. Allocated once
+            // per window, alongside the swapchain, and reused every frame -
+            // resetting a command buffer is much cheaper than re-creating one.
+            nri::CommandAllocator* commandAllocator = nullptr;
+            nri::CommandBuffer* commandBuffer = nullptr;
+
+            // One view per swapchain image, made lazily on first use and kept.
+            // A view is how a texture becomes a colour attachment; the swapchain
+            // gives textures, not views.
+            nri::Descriptor* imageViews[8] = {};
+
+            // The host fence that says "the GPU has finished this frame". Without
+            // waiting on it the command buffer would be reset while still in
+            // flight. Starts at 0 and is bumped once per frame.
+            nri::Fence* frameFence = nullptr;
+            uint64_t frameValue = 0;
+
+            // Frames that actually reached the compositor. Only used by the
+            // PRIME_PIXELS proof, so it is not a frame counter for rendering.
+            unsigned long long presented = 0;
+        };
+        std::unordered_map<void*, Surface> surfaces;
+
+        bool Enumerate();
+        bool CreateDevice();
+
+        bool CreateSwapChain(Surface& s, void* display, void* surface,
+                             uint64_t x11Window, int kind, uint32_t width, uint32_t height);
     };
 
 }

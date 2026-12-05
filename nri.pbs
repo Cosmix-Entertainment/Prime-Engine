@@ -26,8 +26,7 @@
 # Never list them on Linux or the compile dies on a missing header.
 #
 # THE VK BACKEND IS NOW COMPILED IN. Two vendored dependencies make it possible,
-# and BOTH are required - NRI's own CMakeLists pins exactly these:
-#
+# and BOTH are required - NRI's own CMakeLists pins exactly these:#
 #   third_party/VMA/vk_mem_alloc.h                  VMA 3.5.0, commit 0f1a757
 #   third_party/Vulkan-Headers/include/             Vulkan-Headers v1.4.368
 #
@@ -46,7 +45,50 @@
 # .c note: none here. NRI is all .cpp, so g++ is used. If you ever add a .c file
 # to this group PBS gives it gcc automatically and strips the -std flag.
 
-NRI flags "-std=c++17" "-DNRI_ENABLE_VALIDATION_SUPPORT" "-DNRI_ENABLE_NONE_SUPPORT" "-DNRI_ENABLE_VK_SUPPORT"
+# THE PLATFORM SURFACE DEFINES - WITHOUT THESE NRI CANNOT PRESENT.
+# SwapChainVK.hpp guards its surface creation with #ifdef VK_USE_PLATFORM_XLIB_KHR
+# and #ifdef VK_USE_PLATFORM_WAYLAND_KHR. Undefined, BOTH branches compile out,
+# the swapchain is created with no VkSurfaceKHR, and presenting silently does
+# nothing - no error, no picture. NRI's own CMakeLists defines exactly these from
+# its NRI_ENABLE_XLIB_SUPPORT / NRI_ENABLE_WAYLAND_SUPPORT options; PBS has no
+# equivalent, so they are set by hand here.
+#
+# Both are defined, not just the one this session uses: the engine picks the
+# driver at run time, and a build that only knows one of them cannot start under
+# the other. vulkan.h pulls in <X11/Xlib.h> / vulkan_wayland.h itself when the
+# macro is set, so no extra include path is needed. The system headers exist
+# (/usr/include/X11/Xlib.h, /usr/include/wayland-client.h).
+#
+# NRI's window structs take raw void*/uint64_t, so the ENGINE side needs nothing
+# from Xlib or wayland-client either - SDL hands over the pointers
+# (SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER etc), which is how the old platform
+# layer dodged Xlib's macro war.
+#
+# THE -include THAT MAKES THE DEFINES WORK. Defining the macros alone breaks the
+# build with 245 errors, all "reference to 'Window' is ambiguous" out of Xlib.h.
+# Cause: NRI does "using namespace nri;" ABOVE its .hpp includes (Shared.cpp:19),
+# so vulkan.h and Xlib.h are parsed with nri::Window in scope and every bare
+# Window in Xlib.h is ambiguous against struct nri::Window. Force-including
+# vulkan.h FIRST parses it at global scope, before any namespace is opened; its
+# include guards then make the later in-namespace include a no-op. Measured:
+# 245 errors without this, 0 with it, on all four NRI sources. The path is given
+# in full so the flag does not depend on -I ordering.
+#
+# Xlib's macro war (None/Success/Bool/Status as bare tokens) is contained to the
+# NRI group by this same file's group-scoping - the Prime group never sees it.
+
+# NRI_ENABLE_XLIB_SUPPORT / NRI_ENABLE_WAYLAND_SUPPORT are NOT the same thing as
+# the VK_USE_PLATFORM_* macros above, and both pairs are needed. The VK_USE ones
+# turn on Vulkan's surface-creation code; the NRI_ENABLE ones turn on NRI's OWN
+# window validation. Without the NRI_ENABLE pair, DeviceVal::CreateSwapChain
+# compiles its window check down to "isWindowValid = false" and EVERY swapchain
+# is rejected with "'window' is invalid" - the exact silent-failure shape, and
+# it dumped core on the first run.
+#
+# NRI's CMake sets these from its NRI_ENABLE_XLIB_SUPPORT/NRI_ENABLE_WAYLAND_SUPPORT
+# options; PBS has no equivalent, so they are set by hand here.
+
+NRI flags "-std=c++17" "-DNRI_ENABLE_VALIDATION_SUPPORT" "-DNRI_ENABLE_NONE_SUPPORT" "-DNRI_ENABLE_VK_SUPPORT" "-DVK_USE_PLATFORM_XLIB_KHR" "-DVK_USE_PLATFORM_WAYLAND_KHR" "-DNRI_ENABLE_XLIB_SUPPORT" "-DNRI_ENABLE_WAYLAND_SUPPORT" "-include" "third_party/Vulkan-Headers/include/vulkan/vulkan.h"
 
 NRI include directory "third_party/NRI/Include"
 NRI include directory "third_party/NRI/Source"

@@ -45,7 +45,11 @@ namespace Prime::Kinetic {
         HandleTable& GetHandles() { return handles; }
 
         // --- Object Spawning & Lifecycle ---
-        Handle Create(std::string_view className, std::string name = "");
+        // parent is optional: an invalid handle means top level. Passing one
+        // links both ways (child records parent, parent records child) so a
+        // script can walk either direction.
+        Handle Create(std::string_view className, std::string name = "",
+                      Handle parent = Handle{});
 
         bool Initialize();
         void Run();

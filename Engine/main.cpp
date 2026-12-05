@@ -11,7 +11,7 @@ int main() {
 
     auto window = Prime::Kinetic::C::gI().Create("Window");
     auto window2 = Prime::Kinetic::C::gI().Create("Window");
-    Prime::Kinetic::C::gI().Create("Transform");
+    Prime::Kinetic::C::gI().Create("Transform3D");
     
     if (Prime::Kinetic::Exposed* win = Prime::Kinetic::C::gI().GetHandles().resolve(window)) {
         win->SetProperty("Title", std::string("Engine"));

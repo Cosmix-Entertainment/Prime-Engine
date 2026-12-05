@@ -43,6 +43,9 @@ namespace Prime::Monorail {
         OS::IO::O::log("Monorail", "Deinitialize", "Monorail Deinitialize Running");
         Prime::Kinetic::C::gI().Deinitialize();
         Prime::Registry::Shutdown();
+        // Atmosphere BEFORE Panes: the device outlives the windows it will
+        // present into, so it must die first. Reverse of Initialize's order.
+        Prime::Atmosphere::C::gI().Deinitialize();
         Prime::Panes::C::gI().Deinitialize();
     }
 }

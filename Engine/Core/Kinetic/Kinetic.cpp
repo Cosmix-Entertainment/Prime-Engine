@@ -45,7 +45,7 @@ namespace Prime::Kinetic {
     }
 
     // --- Kinetic Singleton Implementation ---
-    Handle C::Create(std::string_view className, std::string name) {
+    Handle C::Create(std::string_view className, std::string name, Handle parent) {
         auto& db = Prime::Registry::DB::GetData();
         auto it = db.find(className);
         if (it == db.end() || !it->second.Create) {
@@ -60,6 +60,20 @@ namespace Prime::Kinetic {
         Handle h = handles.add(raw);
         raw->handle = h;
         raw->ClassName = it->second.Name;
+
+        // LINK THE PARENT BOTH WAYS, before OnReady - a component created in
+        // OnReady needs to be able to walk up from its owner, and a child
+        // needs its parent's world matrix from the first frame.
+        //
+        // Resolved, not trusted: a stale parent handle is a top-level object
+        // rather than a link to freed memory.
+        if (parent.valid()) {
+            if (Exposed* p = handles.resolve(parent)) {
+                raw->parent = parent;
+                p->children.push_back(h);
+            }
+        }
+
         if (!name.empty()) {
             // "name", lowercase - the PROPERTY NAME is the identifier of the
             // reflected member (Exposed::name), not the Field struct's capital-N

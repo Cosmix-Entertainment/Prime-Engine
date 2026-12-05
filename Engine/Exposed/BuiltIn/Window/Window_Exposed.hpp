@@ -16,10 +16,14 @@ PrimeExposed(Window, Prime::Kinetic::Exposed) {
     
     private:
         Prime::Panes::NWindow *newWin;
+        // Whether the Vulkan swapchain has been attached yet. Attach is deferred
+        // to the first Process() - see the comment there.
+        bool attached = false;
     public:
         std::string Title;
         Window();
         ~Window();
+        Prime::Panes::NWindow RetrieveNative();
         // Process(), not update(): Exposed declares virtual Process() and
         // Update() calls it. A subclass defining update() is a DIFFERENT
         // function and simply never gets called - which is why the window

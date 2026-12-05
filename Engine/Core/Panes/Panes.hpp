@@ -16,6 +16,15 @@ namespace Prime::Panes {
 
     static std::string GetSDLVersion();
 
+    // Which native handle kind a window carries, so a consumer knows which
+    // fields below are meaningful. SDL picks the driver, so this is recorded
+    // rather than assumed.
+    enum class NativeKind {
+        None,     // SDL did not give us a handle (should not happen)
+        Wayland,  // nativeDisplay + nativeSurface
+        Xlib      // nativeDisplay + nativeWindow
+    };
+
     struct NWindow {
         SDL_Window *window;
         SDL_GLContext gl;
@@ -23,6 +32,16 @@ namespace Prime::Panes {
         float r, g, b;
         bool should_close;
         std::string name;
+
+        // ---- native handle ------------------------------------------------
+        // What a Vulkan surface needs. Raw pointers, NOT Xlib/wayland-client
+        // types, because SDL hands them over already resolved - which is how
+        // Xlib's macro war (None/Success/Bool as bare tokens) stays out of the
+        // engine entirely.
+        NativeKind nativeKind = NativeKind::None;
+        void *nativeDisplay = nullptr;   // wl_display*  or  Display*
+        void *nativeSurface = nullptr;   // wl_surface*  (wayland only)
+        uint64_t nativeWindow = 0;       // Window XID    (xlib only)
     };
 
     struct C {

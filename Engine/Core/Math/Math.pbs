@@ -1,0 +1,5 @@
+
+# Math is header-only: math.hpp is templates and inline functions, so there is no
+# .cpp to compile and nothing to include here. The file exists so the folder
+# follows the same shape as every other Core subdir, and so a future .cpp (say a
+# mat4 inverse) has an obvious home.

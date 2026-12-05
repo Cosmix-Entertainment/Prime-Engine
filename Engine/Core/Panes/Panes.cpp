@@ -53,31 +53,54 @@ namespace Prime::Panes {
         // creation, so setting it later has no effect.
         SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
 
-        SDL_Window *sdlWindow = SDL_CreateWindow(title, width, height, SDL_WINDOW_OPENGL);
+        // ---- GL context, or not -------------------------------------------
+        // On Wayland a wl_surface can only be driven by ONE client at a time.
+        // SDL's EGL window surface and Vulkan's WSI both attach buffers to the
+        // SAME wl_surface, so holding a GL context makes vkCreateSwapchainKHR
+        // fail with VK_ERROR_SURFACE_LOST_KHR (-1000000000), then "Surface is
+        // not supported".
+        //
+        // PROVEN, not assumed: with the GL context skipped, BOTH swapchains
+        // succeed and teardown is clean; with it, both fail.
+        //
+        // X11 does NOT have this problem - one X11 window carries separate GLX
+        // and Vulkan drawables - so x11 keeps its GL context and the GL clear
+        // path, and only wayland goes Vulkan-only.
+        //
+        // PRIME_NO_GL forces it either way, which is how the experiment ran.
+        const char *driver = SDL_GetCurrentVideoDriver();
+        bool noGl = getenv("PRIME_NO_GL") != nullptr
+                    || (driver && SDL_strcmp(driver, "wayland") == 0);
+
+        SDL_Window *sdlWindow = SDL_CreateWindow(title, width, height,
+            noGl ? 0 : SDL_WINDOW_OPENGL);
 
         if (!sdlWindow) {
             OS::IO::O::log("Panes", "Create Window", "SDL_CreateWindow failed '%s'", SDL_GetError());
             return nullptr;
         }
 
-        SDL_GLContext gl = SDL_GL_CreateContext(sdlWindow);
-        if (!gl) {
-            OS::IO::O::log("Panes", "Create Window", "SDL_GL_CreateContext failed '%s'", SDL_GetError());
-            SDL_DestroyWindow(sdlWindow);
-            return nullptr;
-        }
-        SDL_GL_MakeCurrent(sdlWindow, gl);
+        SDL_GLContext gl = nullptr;
+        if (!noGl) {
+            gl = SDL_GL_CreateContext(sdlWindow);
+            if (!gl) {
+                OS::IO::O::log("Panes", "Create Window", "SDL_GL_CreateContext failed '%s'", SDL_GetError());
+                SDL_DestroyWindow(sdlWindow);
+                return nullptr;
+            }
+            SDL_GL_MakeCurrent(sdlWindow, gl);
 
-        // glad wants void*(*)(const char*); SDL_GL_GetProcAddress returns
-        // void(*)(void). The lambda's cast bridges the two - without it
-        // gladLoadGLLoader fails.
-        if (!gladLoadGLLoader((GLADloadproc)+[](const char *n) -> void* {
-                return (void*)SDL_GL_GetProcAddress(n);
-            })) {
-            OS::IO::O::log("Panes", "Create Window", "Failed to initialize GLAD");
-            SDL_GL_DestroyContext(gl);
-            SDL_DestroyWindow(sdlWindow);
-            return nullptr;
+            // glad wants void*(*)(const char*); SDL_GL_GetProcAddress returns
+            // void(*)(void). The lambda's cast bridges the two - without it
+            // gladLoadGLLoader fails.
+            if (!gladLoadGLLoader((GLADloadproc)+[](const char *n) -> void* {
+                    return (void*)SDL_GL_GetProcAddress(n);
+                })) {
+                OS::IO::O::log("Panes", "Create Window", "Failed to initialize GLAD");
+                SDL_GL_DestroyContext(gl);
+                SDL_DestroyWindow(sdlWindow);
+                return nullptr;
+            }
         }
 
         NWindow *window = new NWindow{};
@@ -90,13 +113,55 @@ namespace Prime::Panes {
         window->b = b;
         window->should_close = false;
         window->name = title;
+
+        // ---- native handle ------------------------------------------------
+        // Recorded here, at creation, so a consumer (a Vulkan surface) has it
+        // ready without asking SDL again later. The DRIVER decides which fields
+        // mean anything - SDL picks it, so it is read, not assumed.
+        //
+        // SDL resolves the pointers for us, so neither Xlib.h nor
+        // wayland-client.h is needed here: that keeps Xlib's macro war
+        // (None/Success/Bool/Status as bare tokens) out of the engine.
+        // `driver` was already read above, when deciding whether to make a GL
+        // context, so it is reused rather than asked for twice.
+        SDL_PropertiesID props = SDL_GetWindowProperties(sdlWindow);
+
+        if (driver && SDL_strcmp(driver, "wayland") == 0) {
+            window->nativeKind = NativeKind::Wayland;
+            window->nativeDisplay = SDL_GetPointerProperty(props,
+                SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER, nullptr);
+            window->nativeSurface = SDL_GetPointerProperty(props,
+                SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER, nullptr);
+        } else if (driver && SDL_strcmp(driver, "x11") == 0) {
+            window->nativeKind = NativeKind::Xlib;
+            window->nativeDisplay = SDL_GetPointerProperty(props,
+                SDL_PROP_WINDOW_X11_DISPLAY_POINTER, nullptr);
+            // The X11 window is a NUMBER, not a pointer: a Window XID.
+            window->nativeWindow = (uint64_t)SDL_GetNumberProperty(props,
+                SDL_PROP_WINDOW_X11_WINDOW_NUMBER, 0);
+        }
+
+        if (window->nativeKind == NativeKind::None) {
+            OS::IO::O::log("Panes", "Create Window",
+                "No native handle for driver '%s' - a Vulkan surface cannot be made",
+                driver ? driver : "null");
+        } else {
+            OS::IO::O::log("Panes", "Create Window", "Native handle '%s' (display %p, surface %p, window %llu)",
+                driver, window->nativeDisplay, window->nativeSurface,
+                (unsigned long long)window->nativeWindow);
+        }
+
         gWindows.push_back(window);
 
-        // Initial clear, so the window is never shown undefined.
-        glViewport(0, 0, width, height);
-        glClearColor(r, g, b, 1.0f);
-        glClear(GL_COLOR_BUFFER_BIT);
-        SDL_GL_SwapWindow(sdlWindow);
+        // Initial clear, so the window is never shown undefined. Skipped when
+        // there is no GL context (PRIME_NO_GL) - glad never loaded, so these are
+        // null-pointer calls, which is exactly what segfaulted the experiment.
+        if (!noGl) {
+            glViewport(0, 0, width, height);
+            glClearColor(r, g, b, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            SDL_GL_SwapWindow(sdlWindow);
+        }
 
         return window;
     }
@@ -104,10 +169,15 @@ namespace Prime::Panes {
     void C::RenderWindow(NWindow *window) {
         if (!window || window->should_close) return;
 
-        SDL_GL_MakeCurrent(window->window, window->gl);
-
         SDL_Window* sdlWindow = window->window;
         SDL_SetWindowTitle(sdlWindow, window->name.c_str());
+
+        // No GL context (the PRIME_NO_GL experiment): glad never loaded, so
+        // every gl* call below would be a null-pointer call. Vulkan owns the
+        // surface instead, so the frame is presented through NRI elsewhere.
+        if (!window->gl) return;
+
+        SDL_GL_MakeCurrent(window->window, window->gl);
 
         glViewport(0, 0, window->width, window->height);
         glClearColor(window->r, window->g, window->b, 1.0f);
