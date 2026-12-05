@@ -7,7 +7,7 @@
 | **Shading language** | Slang |
 | **Status** | Design spec v3. Each major item carries a status tag (Section 1.4) |
 
-> **At a glance.** Primary visibility stays raster. Indirect light and reflections start as screen-space path tracing (SSPT). When a path leaves the screen or cannot be resolved there, it continues in world space: sharp paths trace an exact ray through a backend-neutral interface (default backend: a variable-size sparse voxel scene), and everything else reads a single stack of **Radiance Cascades** (RC) that serves as both the diffuse GI and the specular reflection source. Off-screen hits are lit from three world-space pieces: surface attributes and cached lit radiance in the voxel scene, light sources in a world-space light tree built for very large light counts, and indirect light from the RC themselves (Section 6). Caustic Cascades remain a separate gather. There are no irradiance probes, no separate SSR, and no screen-space light data.
+> **At a glance.** Primary visibility stays raster. Indirect light and reflections start as screen-space path tracing (SSPT). When a path leaves the screen or cannot be resolved there, it continues in world space: sharp paths trace an exact ray through a backend-neutral interface (default backend: a variable-size sparse voxel scene), and everything else reads a single stack of **Radiance Cascades** (RC) that serves as both the diffuse GI and the specular reflection source. Off-screen hits are lit from three world-space pieces: surface attributes and cached lit radiance in the voxel scene, light sources in a world-space light tree of custom-shaped emitters, built for very large counts, and indirect light from the RC themselves (Section 6). Caustic Cascades remain a separate gather. There are no irradiance probes, no separate SSR, and no screen-space light data.
 
 ---
 
@@ -19,7 +19,7 @@
 - Keep rasterization for primary visibility. Rays exist only as secondary paths from surface points the raster pass already found.
 - Work on compute-only GPUs (Pascal class). Hardware RT is an optional backend, not a requirement.
 - Never hard-code the cascade logic to one scene representation (SDF, BVH, SVO, or RT).
-- Scale to very large light counts: shading cost follows the number of light samples taken, not the number of lights.
+- Scale to very large numbers of custom-shaped lights: shading cost follows the number of samples taken, not the number of emitters.
 
 ### 1.2 Components
 
@@ -30,7 +30,7 @@
 | Exact-ray tier | World rays from surface points | Nothing stored | Sharp mirrors, glass, water |
 | Caustic Cascades | Gather function (+ optional froxel cache) | Computed irradiance $E(\mathbf{x})$ | Caustics, god rays |
 | Sparse voxel scene (SVO) | World, variable leaf size | Surface attributes + cached diffuse radiance | Default trace backend; off-screen hit shading |
-| World light tree | World, not tied to the camera | Hierarchy of light bounds, power, and orientation cones | Importance-sampling lights anywhere, on- or off-screen, at a cost that grows slowly with light count |
+| World light tree | World, not tied to the camera | Hierarchy of emitter bounds, power, and orientation cones, plus per-shape point samplers | Importance-sampling custom-shaped emitters anywhere, on- or off-screen, at a cost that grows slowly with emitter count |
 | Curvature data | Per mesh or volume | Mean curvature $\kappa$, surface flags | Cone widening, caustic focusing, caster search |
 
 ### 1.3 What changed from earlier drafts
@@ -278,7 +278,7 @@ Updating a voxel is the expensive part (lights plus visibility), so it runs on a
 1. **Demand.** When a trace hits a leaf, it sets a touched flag. Lights or movers changing near a leaf mark it dirty, reusing the existing dirty-mover volumes.
 2. **Selection.** Each frame, a compute pass builds an update list from touched and dirty leaves, prioritizing by staleness, up to a fixed leaf budget. Untouched leaves stop being updated and eventually age out of the working set.
 3. **Evaluation per leaf:**
-   - Direct: importance-sample K lights (K = 1–4) from the **world light tree** (Section 6.6), each weighted by 1/pdf and multiplied by visibility from `TraceOccluded` (or a shadow map where one covers the point). Directional lights are always evaluated.
+   - Direct: importance-sample K emitter points (K = 1–4) from the **world light tree** (Section 6.6): an emitter first, then a point on its surface. Each is weighted by 1/pdf and multiplied by visibility from `TraceOccluded` (or a shadow map where one covers the point). Directional lights are always evaluated.
    - The temporal blend in the next step is also the denoiser: it averages the noisy per-frame light samples over time. A higher weight on new samples reduces lag but increases noise.
    - Indirect: the diffuse view of the RC at the leaf center along its normal.
    - Store $\text{albedo}/\pi \times (E_{\text{direct}} + E_{\text{indirect}})$, blended with the previous value for stability, and clamped.
@@ -296,10 +296,10 @@ void UpdateLeafLighting(uint3 tid : SV_DispatchThreadID)
 
     E += EvalDirectionalLights(p, leaf.normal);    // sun etc.: always evaluated, shadowed
 
-    for (uint k = 0; k < kLightSamples; ++k) {     // importance-sample K lights from the light tree
-        LightSample s = SampleLightTree(p, leaf.normal, rng);   // returns the light and its pdf
-        E += EvalLight(s.light, p, leaf.normal)
-           * LightVisibility(s.light, p, leaf.normal)           // TraceOccluded
+    for (uint k = 0; k < kLightSamples; ++k) {     // K samples: pick an emitter from the tree, then a point on it
+        EmitterSample s = SampleLightTree(p, leaf.normal, rng);   // emitter, point on its surface, emitter normal, pdf
+        E += EvalEmitterSample(s, p, leaf.normal)                 // emission * both cosines / distance^2
+           * EmitterVisibility(s, p, leaf.normal)                 // TraceOccluded toward the sampled point
            / (s.pdf * kLightSamples);
     }
     E += SampleRadianceIrradiance(p + leaf.normal * 0.02, leaf.normal);           // diffuse view of the RC
@@ -311,29 +311,42 @@ void UpdateLeafLighting(uint3 tid : SV_DispatchThreadID)
 }
 ```
 
-### 6.6 World light tree (very large light counts)
+### 6.6 World light tree (very large numbers of custom-shaped emitters)
 
-A per-cell list with a cap cannot hold "practically infinite" lights: either the cap drops real contributions or the lists grow without bound. The design therefore never loops over lights. It **importance-samples** them from a hierarchy, so shading cost depends on the number of samples taken, not the number of lights.
+A per-cell list with a cap cannot hold "practically infinite" lights: either the cap drops real contributions or the lists grow without bound. The design therefore never loops over lights. It **importance-samples** them from a hierarchy, so shading cost depends on the number of samples taken, not the number of emitters.
 
-- **Structure.** A bounding hierarchy (light tree) over all lights. Each node stores bounds, total power, and an orientation cone (for spot and area lights). Directional lights stay in a small separate list and are always evaluated.
-- **Sampling.** For a shading point, walk the tree from the root. At each node pick a child with probability proportional to its estimated contribution to that point (power, distance to the node's bounds, and cone angle) until a single light is reached. Cost is O(log N) per sample. Distant clusters of weak lights are picked as a whole, so crowds of far lights act as aggregates.
-- **Estimator.** Evaluate K lights per point (K = 1–4), each with visibility, weighted by 1/pdf. The result is unbiased but noisy.
+- **Emitters, not points.** Each light is an *emitter*: a shape (in any representation), an emission (color, intensity, optional texture), and a transform. Tree leaves are emitters. A leaf stores bounds, total power, and an orientation cone for its emitting side; internal nodes aggregate their children. For a diffuse emitter, power is $\pi \cdot L_e \cdot A$ (average emission times area). Directional lights stay in a separate small list and are always evaluated.
+- **Splitting.** Large or elongated emitters are split into several leaves (for example clusters of triangles or sub-regions), so the tree can choose the nearer part. Otherwise a long strip light is judged by one centroid and sampled badly up close.
+- **Two-level sampling.**
+  1. Walk the tree from the root to pick an emitter. At each node, choose a child with probability proportional to its estimated contribution to the shading point (power, distance to bounds, cone angle). Cost is O(log N). Distant clusters of weak emitters are picked as a whole, so crowds of far lights act as aggregates.
+  2. Pick a point on that emitter with its shape sampler:
+
+     | Shape representation | Point sampler |
+     | :--- | :--- |
+     | Triangle mesh | Per-mesh table over triangles weighted by emitted power (alias table or CDF), built at load; then a uniform barycentric point |
+     | Analytic shapes (sphere, disk, rectangle, cylinder, tube) | Analytic area sampling; solid-angle sampling where available, which is less noisy for large nearby emitters |
+     | SDF / procedural / voxelized | Sample a power-weighted emissive SVO leaf and a point on its surface (accuracy limited by leaf size), or sample a proxy mesh |
+     | Textured emission | Optional power table over texels, so bright regions are picked more often |
+
+- **Estimator.** K samples per point (K = 1–4). Each sample is rejected if the sampled point faces away from the shading point, which also handles self-occlusion of non-convex shapes. Surviving samples get a visibility test and 1/pdf weighting. The result is unbiased but noisy; sampling uniformly by area is especially noisy for large nearby emitters.
 - **Noise control.** Where results persist over time the noise averages out: the SVO cache's temporal blend (Section 6.5) accumulates samples across frames, and the froxel cache does the same for caustics. For on-screen direct lighting, add reservoir-style reuse across neighboring pixels and frames, plus the denoiser.
-- **Update cost.** Static lights are built into the tree once. Lights that move, toggle, or flicker are refit each frame, so per-frame cost follows the number of *changed* lights. Lights outside the streamed world are not in the tree.
-- **Limits.** The count is not literally unbounded: the tree must fit in memory, and the number of changing lights sets the refit cost. Sizing example: 1 M lights is about 2 M tree nodes; at 32 B per node that is about 64 MB. Illustrative only.
+- **Update cost.** Static emitters are built into the tree once. Emitters that move, toggle, or flicker are refit each frame, so per-frame cost follows the number of *changed* emitters. A deforming or animated emissive shape also needs its sampler table rebuilt. Emitters outside the streamed world are not in the tree.
+- **Limits.** The count is not literally unbounded: the tree must fit in memory, and the number of changing emitters sets the refit cost. Sizing examples (illustrative only): 1 M emitters is about 2 M tree nodes, or about 64 MB at 32 B per node; a 10 k-triangle emissive mesh needs a 10 k-entry sampler table, about 80 KB at 8 B per entry.
 
 ### 6.7 Light tiers, proxies, and double counting
 
-Not every light needs a shadowed sample. There are three tiers:
+Not every emitter needs a shadowed sample. There are three tiers:
 
 1. **The sun and a few dominant lights** are always evaluated explicitly, with shadows, outside the sampler.
-2. **Tree-sampled lights** are the general case: K shadowed samples per point, regardless of how many lights exist.
-3. **Very many small or dim emitters** (neon, screens, lamp arrays, emissive particles) can be represented as **emissive geometry** in the SVO. Their light then arrives through RC rays at a cost independent of how many there are. The trade-offs: no crisp shadows or highlights, resolution limited by leaf size, and small intense emitters are hard to capture with fixed probe directions.
+2. **Tree-sampled emitters** are the explicit tier for custom shapes: K shadowed samples per point regardless of how many emitters exist, giving crisp shadows and accurate direct lighting.
+3. **Emissive-only shapes** (neon, screens, lamp arrays, emissive particles) exist only as emissive voxels in the SVO. Their light arrives through RC rays at a cost independent of how many there are. The trade-offs: no crisp shadows or highlights, resolution limited by leaf size, and small intense shapes are hard to capture with fixed probe directions.
+
+Which shapes go where is an authoring flag, optionally suggested automatically from power and size (for example, promote a shape to explicit when its estimated contribution to nearby surfaces exceeds a threshold). The threshold is unvalidated.
 
 Rules:
 
-- A light is either **explicit** (tiers 1 and 2) or **emissive geometry** (tier 3), never both.
-- Mirrors and refraction should be able to *see* lamps. Visible lights are therefore also stored in the SVO as emissive voxels flagged `VisibleOnly`. Such a proxy is seen by rays but contributes no light itself; its lighting comes from its explicit entry.
+- A shape's *lighting* comes from one place: explicit sampling (tiers 1 and 2) or the RC (tier 3), never both.
+- Mirrors, refraction, and SSPT must still be able to *see* explicit shapes. Each explicit shape is therefore also stored in the SVO as emissive voxels flagged `VisibleOnly`. Such a proxy is seen by rays but adds no light to the RC.
 
 ### 6.8 Shadows
 
@@ -343,6 +356,7 @@ Visibility uses `TraceOccluded` through the active backend by default, because i
 
 - **Latency.** The cache reflects light changes after a delay of one or more frames, so fast-moving lights may look laggy.
 - **Light leaking and thin geometry** depend on SVO leaf size.
+- **Explicit emitters and rough reflections.** Because explicit shapes add no light to the RC, they do not appear in rough or glossy RC reads. Sharp reflections still see them through exact rays and the `VisibleOnly` proxy.
 - **Noise.** Stochastic light sampling is noisy per frame. The cache blend trades noise against lag, and a fast-changing light shows both.
 - **Glints.** Glossy highlights from lights on off-screen hits exist only through the optional analytic tier.
 - **Dynamic geometry** needs SVO updates every frame it moves (Appendix A).
@@ -360,7 +374,8 @@ All numbers below are arithmetic from the design, not measurements.
 | Exact-ray tier worst case (1080p, every pixel smooth, 3 bounces) | 6.2 M rays |
 | Rejected alternative: C0 at about 1° resolution (about $200 \times 200$ bins) | About 5.2 B rays, about 42 GB |
 | SVO example (8 Mi leaves × 24 B) | 192 MiB |
-| Light tree example (1 M lights, about 2 M nodes × 32 B) | About 64 MB |
+| Light tree example (1 M emitters, about 2 M nodes × 32 B) | About 64 MB |
+| Shape sampler table (10 k-triangle emissive mesh, 8 B per entry) | About 80 KB |
 
 The prototype ran at about 15 fps in a browser on an Intel Core Ultra 5 integrated GPU (user-reported, not profiled). Its dominant cost is probably the caustic gather, evaluated up to 10 times per pixel in the fog march, which the froxel cache in Section 13 is meant to remove. SSPT cost depends on its own sampling and denoising settings and is not estimated here.
 
@@ -951,7 +966,7 @@ Rather than separate hard-coded equations for water waves, fluted glass, curved 
 Given an evaluation point $\mathbf{x}$ (a surface hit, or a sample inside a medium) and a caster intersection $\mathbf{p}_s$ with normal $\mathbf{N}(\mathbf{p}_s)$ and curvature $\kappa(\mathbf{p}_s)$:
 
 - **Normal** steers the reverse-gather ray via `refract` or `reflect`. This covers macro-curved lenses and chalices as well as fluted or grooved glass.
-- **Curvature** scales flux density through the lensmaker Jacobian $G = 1 / \lvert 1 + d \cdot \kappa_{\text{opt}} \rvert$, per RGB channel (`ior + (ch - 1) * dispersion`), against lights importance-sampled from the **world light tree** (Section 6.6), plus the global directional list.
+- **Curvature** scales flux density through the lensmaker Jacobian $G = 1 / \lvert 1 + d \cdot \kappa_{\text{opt}} \rvert$, per RGB channel (`ior + (ch - 1) * dispersion`), against emitter points importance-sampled from the **world light tree** (Section 6.6, including points on custom-shaped emitters), plus the global directional list.
 - **Caster search is backend-neutral:** casters are found with `TraceClosest` along the light direction, using `surfaceMask` to select curved or refractive surfaces. The prototype did this by sphere-tracing its SDF, plus analytic tests for the water plane and fluted panel.
 - **Compound chaining:** each interface outputs a bent ray and a gain $G_1$; a second upstream caster multiplies in $G_2$, so water ripples warp the caustics of submerged glass.
 - **Off-screen persistence:** casters and lights live in world-space structures, so caustics stay active at screen edges even when the caster is off-screen.
@@ -1141,3 +1156,7 @@ A single-file WebGPU/WGSL sandbox implemented a subset of this design: three-lev
 **Tuning values**
 
 18. **Unexplained constants.** `EvaluateBentLightCaustic` contains many magic numbers (for example 0.85, 0.42, 0.72, 0.75, 0.333, 0.90, and the gain clamps 0.35–6.2 / 0.45–3.8 / 8.5), and several shaders use fixed offsets (0.15, 0.12, 2.5). A constants table with rationale would help.
+
+**Custom-shaped emitters**
+
+19. **Not yet specified:** the sampler for each shape representation, emitter splitting rules, the rule for promoting a shape from emissive-only to explicit, handling of animated or deforming emitters (sampler tables must be rebuilt), and textured emission. Explicit emitters also do not appear in rough or glossy RC reads; adding their radiance to the RC would double count diffuse direct light unless the diffuse view masks them.
