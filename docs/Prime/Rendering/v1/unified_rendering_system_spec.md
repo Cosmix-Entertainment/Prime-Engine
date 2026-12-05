@@ -7,7 +7,7 @@
 | **Shading language** | Slang |
 | **Status** | Design spec v3. Each major item carries a status tag (Section 1.4) |
 
-> **At a glance.** Primary visibility stays raster. Indirect light and reflections start as screen-space path tracing (SSPT). When a path leaves the screen or cannot be resolved there, it continues in world space: sharp paths trace an exact ray through a backend-neutral interface (default backend: a variable-size sparse voxel scene), and everything else reads a single stack of **Radiance Cascades** (RC) that serves as both the diffuse GI and the specular reflection source. Off-screen hits are lit from three world-space pieces: surface attributes and cached lit radiance in the voxel scene, light sources in a world-space light grid, and indirect light from the RC themselves (Section 6). Caustic Cascades remain a separate gather. There are no irradiance probes, no separate SSR, and no screen-space light data.
+> **At a glance.** Primary visibility stays raster. Indirect light and reflections start as screen-space path tracing (SSPT). When a path leaves the screen or cannot be resolved there, it continues in world space: sharp paths trace an exact ray through a backend-neutral interface (default backend: a variable-size sparse voxel scene), and everything else reads a single stack of **Radiance Cascades** (RC) that serves as both the diffuse GI and the specular reflection source. Off-screen hits are lit from three world-space pieces: surface attributes and cached lit radiance in the voxel scene, light sources in a world-space light tree built for very large light counts, and indirect light from the RC themselves (Section 6). Caustic Cascades remain a separate gather. There are no irradiance probes, no separate SSR, and no screen-space light data.
 
 ---
 
@@ -19,6 +19,7 @@
 - Keep rasterization for primary visibility. Rays exist only as secondary paths from surface points the raster pass already found.
 - Work on compute-only GPUs (Pascal class). Hardware RT is an optional backend, not a requirement.
 - Never hard-code the cascade logic to one scene representation (SDF, BVH, SVO, or RT).
+- Scale to very large light counts: shading cost follows the number of light samples taken, not the number of lights.
 
 ### 1.2 Components
 
@@ -29,14 +30,14 @@
 | Exact-ray tier | World rays from surface points | Nothing stored | Sharp mirrors, glass, water |
 | Caustic Cascades | Gather function (+ optional froxel cache) | Computed irradiance $E(\mathbf{x})$ | Caustics, god rays |
 | Sparse voxel scene (SVO) | World, variable leaf size | Surface attributes + cached diffuse radiance | Default trace backend; off-screen hit shading |
-| World light grid | World, camera-snapped | Per-cell light lists | Finding lights anywhere, on- or off-screen |
+| World light tree | World, not tied to the camera | Hierarchy of light bounds, power, and orientation cones | Importance-sampling lights anywhere, on- or off-screen, at a cost that grows slowly with light count |
 | Curvature data | Per mesh or volume | Mean curvature $\kappa$, surface flags | Cone widening, caustic focusing, caster search |
 
 ### 1.3 What changed from earlier drafts
 
 | Earlier idea | Now |
 | :--- | :--- |
-| Global G-buffer holding light data | Split into SVO surface attributes, a world light grid, and cached lit radiance in the SVO (Section 6) |
+| Global G-buffer holding light data | Split into SVO surface attributes, a world light tree, and cached lit radiance in the SVO (Section 6) |
 | Irradiance probes | Diffuse view of the RC; no second probe set |
 | Reflection Cascades as a separate stack | Specular view of the same RC; shared traces and storage |
 | Separate SSR | Not needed; SSPT is the screen-space stage |
@@ -82,13 +83,13 @@ $$L = L_{\text{screen}} + T_{\text{screen}} \cdot L_{\text{world}}$$
 
 ## 3. Per-Frame Render Graph
 
-1. **Raster: shadow maps, G-Buffer, Forward+ direct lighting** *(GPU)*. Produces the G-Buffer and the lit color buffer for visible surfaces. Tile-based Forward+ light lists are screen-space, so off-screen lights are not in them. This is why Section 6 adds a world light grid.
+1. **Raster: shadow maps, G-Buffer, Forward+ direct lighting** *(GPU)*. Produces the G-Buffer and the lit color buffer for visible surfaces. Tile-based Forward+ light lists are screen-space, so off-screen lights are not in them. This is why Section 6 adds a world light tree. Tile lists also cap how many lights a tile can hold, so with very large light counts, on-screen direct lighting needs the same sampler (Section 6.6).
 2. **World updates** *(C++ host)*. Snap each RC clipmap origin to integer voxel increments (`floor(camPos / voxelSize) * voxelSize`) and mark newly scrolled slices dirty; apply SVO updates for changed geometry; upload dirty-mover volumes.
-3. **World light grid build** *(GPU)* **[Proposed]**. Bins every light from the full light list (not the screen tile lists) into a camera-snapped 3D grid.
+3. **World light tree build / refit** *(GPU)* **[Proposed]**. Builds or refits a hierarchy over all lights (not the screen tile lists). Static lights are built once; only changed lights are refit each frame.
 4. **Demand-driven probe marking** (`MarkActiveProbes.slang`) *(GPU)* **[Designed]**.
 5. **Active-probe compaction** *(GPU)* **[Designed]**. Produces `activeProbeList` and the indirect dispatch arguments. Not specified in this document.
 6. **RC trace and top-down merge, C2 → C1 → C0** (`TraceAndMergeCascade.slang`) *(GPU)* **[Validated, in a different form]**. Rays go through the tracing interface. Hits are shaded with the hit-radiance function (Section 6.4), which reads the SVO cache and the previous frame's RC.
-7. **SVO cache update, budgeted** *(GPU)* **[Proposed]**. Re-lights a limited number of voxels using the light grid and the freshly merged RC (Section 6.5).
+7. **SVO cache update, budgeted** *(GPU)* **[Proposed]**. Re-lights a limited number of voxels using lights sampled from the light tree and the freshly merged RC (Section 6.5).
 8. **SSPT and world fallback** *(GPU)*. Stage 1 per pixel, then stage 2 as in Section 2, including exact rays for sharp paths.
 9. **Caustics and media** *(GPU)* **[Validated]**. Caustic gather in surface lighting and, optionally, froxel injection for god rays.
 10. **Resolve and denoise** *(GPU)*. Blend tiers by roughness, apply bilateral filtering with G-Buffer normals and depth, and perform temporal accumulation. The result becomes next frame's lit color buffer.
@@ -241,7 +242,7 @@ A G-buffer is a per-pixel record of one view, so off-screen points have no pixel
 | Piece | Lives in | Role |
 | :--- | :--- | :--- |
 | Surface attributes | SVO leaves | What the surface is |
-| Light sources | World light grid | Which lights can reach a given world position |
+| Light sources | World light tree | A few importance-sampled lights per point, chosen from all lights |
 | Cached lit radiance (diffuse only) | SVO leaves | Pre-summed outgoing diffuse light, updated lazily |
 
 The viewer-dependent specular part is never cached. It comes from the RC, from an exact bounce, or from an analytic highlight (Section 6.4).
@@ -256,7 +257,7 @@ where $m$ is metallic, $F$ is Fresnel, and $L_{\text{spec}}$ is the reflected-di
 
 1. **Exact bounce**, if the hit is sharp and bounce budget remains.
 2. **RC specular lookup** at $\mathbf{x}$ along the reflected direction, otherwise.
-3. **Optional analytic highlight** for the sun and a few dominant lights from the light grid, with visibility from `TraceOccluded`. This is only for sharp hits, because the cache holds diffuse light only and would otherwise lose glints.
+3. **Optional analytic highlight** for the sun and a few dominant lights from the light tree, with visibility from `TraceOccluded`. This is only for sharp hits, because the cache holds diffuse light only and would otherwise lose glints.
 
 ```slang
 // Illustrative sketch, not compiled.
@@ -277,7 +278,8 @@ Updating a voxel is the expensive part (lights plus visibility), so it runs on a
 1. **Demand.** When a trace hits a leaf, it sets a touched flag. Lights or movers changing near a leaf mark it dirty, reusing the existing dirty-mover volumes.
 2. **Selection.** Each frame, a compute pass builds an update list from touched and dirty leaves, prioritizing by staleness, up to a fixed leaf budget. Untouched leaves stop being updated and eventually age out of the working set.
 3. **Evaluation per leaf:**
-   - Direct: sum the lights returned by the **world light grid** cell at the leaf, each multiplied by visibility from `TraceOccluded` (or a shadow map where one covers the point).
+   - Direct: importance-sample K lights (K = 1–4) from the **world light tree** (Section 6.6), each weighted by 1/pdf and multiplied by visibility from `TraceOccluded` (or a shadow map where one covers the point). Directional lights are always evaluated.
+   - The temporal blend in the next step is also the denoiser: it averages the noisy per-frame light samples over time. A higher weight on new samples reduces lag but increases noise.
    - Indirect: the diffuse view of the RC at the leaf center along its normal.
    - Store $\text{albedo}/\pi \times (E_{\text{direct}} + E_{\text{indirect}})$, blended with the previous value for stability, and clamped.
 4. **Multi-bounce** falls out of the loop: the RC trace reads the cache, and the cache reads the RC from the previous frame. Albedo below 1 keeps the feedback bounded; clamping guards against spikes.
@@ -292,10 +294,13 @@ void UpdateLeafLighting(uint3 tid : SV_DispatchThreadID)
     float3 p       = LeafCenterWorld(leafIdx);
     float3 E       = float3(0.0);
 
-    LightCell cell = LightGridCellAt(p);           // world light grid, not screen tiles
-    for (uint i = 0; i < cell.count; ++i) {
-        Light l = lights[lightIndices[cell.offset + i]];
-        E += EvalLight(l, p, leaf.normal) * LightVisibility(l, p, leaf.normal);   // TraceOccluded
+    E += EvalDirectionalLights(p, leaf.normal);    // sun etc.: always evaluated, shadowed
+
+    for (uint k = 0; k < kLightSamples; ++k) {     // importance-sample K lights from the light tree
+        LightSample s = SampleLightTree(p, leaf.normal, rng);   // returns the light and its pdf
+        E += EvalLight(s.light, p, leaf.normal)
+           * LightVisibility(s.light, p, leaf.normal)           // TraceOccluded
+           / (s.pdf * kLightSamples);
     }
     E += SampleRadianceIrradiance(p + leaf.normal * 0.02, leaf.normal);           // diffuse view of the RC
 
@@ -306,28 +311,39 @@ void UpdateLeafLighting(uint3 tid : SV_DispatchThreadID)
 }
 ```
 
-### 6.6 World light grid
+### 6.6 World light tree (very large light counts)
 
-- A 3D grid over the RC coverage, camera-snapped like the cascades, built each frame by a compute pass from the **full** light list.
-- Each light is inserted into every cell its influence sphere overlaps. Each cell stores an offset and count into a shared index buffer, with a per-cell cap that drops the weakest contributions.
-- Directional lights (the sun) live in a small global list. Lights whose radius exceeds the grid go into a capped global list.
-- Sizing example: a $64 \times 32 \times 64$ grid with 8-byte cell headers is 1 MiB, plus an index buffer sized by the per-cell cap.
+A per-cell list with a cap cannot hold "practically infinite" lights: either the cap drops real contributions or the lists grow without bound. The design therefore never loops over lights. It **importance-samples** them from a hierarchy, so shading cost depends on the number of samples taken, not the number of lights.
 
-### 6.7 Light proxies and double counting
+- **Structure.** A bounding hierarchy (light tree) over all lights. Each node stores bounds, total power, and an orientation cone (for spot and area lights). Directional lights stay in a small separate list and are always evaluated.
+- **Sampling.** For a shading point, walk the tree from the root. At each node pick a child with probability proportional to its estimated contribution to that point (power, distance to the node's bounds, and cone angle) until a single light is reached. Cost is O(log N) per sample. Distant clusters of weak lights are picked as a whole, so crowds of far lights act as aggregates.
+- **Estimator.** Evaluate K lights per point (K = 1–4), each with visibility, weighted by 1/pdf. The result is unbiased but noisy.
+- **Noise control.** Where results persist over time the noise averages out: the SVO cache's temporal blend (Section 6.5) accumulates samples across frames, and the froxel cache does the same for caustics. For on-screen direct lighting, add reservoir-style reuse across neighboring pixels and frames, plus the denoiser.
+- **Update cost.** Static lights are built into the tree once. Lights that move, toggle, or flicker are refit each frame, so per-frame cost follows the number of *changed* lights. Lights outside the streamed world are not in the tree.
+- **Limits.** The count is not literally unbounded: the tree must fit in memory, and the number of changing lights sets the refit cost. Sizing example: 1 M lights is about 2 M tree nodes; at 32 B per node that is about 64 MB. Illustrative only.
 
-Mirrors and refraction should be able to *see* lamps. Visible lights are therefore also stored in the SVO as emissive voxels flagged `VisibleOnly`. The rule for avoiding double lighting:
+### 6.7 Light tiers, proxies, and double counting
 
-- A light is either **explicit** (in the light grid) or **emissive geometry** (lit through RC rays), never both.
-- A `VisibleOnly` proxy is seen by rays but contributes no light on its own; its lighting comes from the explicit light-grid entry.
+Not every light needs a shadowed sample. There are three tiers:
+
+1. **The sun and a few dominant lights** are always evaluated explicitly, with shadows, outside the sampler.
+2. **Tree-sampled lights** are the general case: K shadowed samples per point, regardless of how many lights exist.
+3. **Very many small or dim emitters** (neon, screens, lamp arrays, emissive particles) can be represented as **emissive geometry** in the SVO. Their light then arrives through RC rays at a cost independent of how many there are. The trade-offs: no crisp shadows or highlights, resolution limited by leaf size, and small intense emitters are hard to capture with fixed probe directions.
+
+Rules:
+
+- A light is either **explicit** (tiers 1 and 2) or **emissive geometry** (tier 3), never both.
+- Mirrors and refraction should be able to *see* lamps. Visible lights are therefore also stored in the SVO as emissive voxels flagged `VisibleOnly`. Such a proxy is seen by rays but contributes no light itself; its lighting comes from its explicit entry.
 
 ### 6.8 Shadows
 
-Visibility uses `TraceOccluded` through the active backend by default, because it works off-screen and its cost is bounded by the update budget (only updated leaves are shaded). Existing shadow maps can be used wherever they cover the point.
+Visibility uses `TraceOccluded` through the active backend by default, because it works off-screen and its cost is bounded by the update budget (only updated leaves are shaded, with K shadow rays per leaf no matter how many lights exist). Existing shadow maps can be used wherever they cover the point.
 
 ### 6.9 Known limits
 
 - **Latency.** The cache reflects light changes after a delay of one or more frames, so fast-moving lights may look laggy.
 - **Light leaking and thin geometry** depend on SVO leaf size.
+- **Noise.** Stochastic light sampling is noisy per frame. The cache blend trades noise against lag, and a fast-changing light shows both.
 - **Glints.** Glossy highlights from lights on off-screen hits exist only through the optional analytic tier.
 - **Dynamic geometry** needs SVO updates every frame it moves (Appendix A).
 - **No prototype evidence.** The prototype lit hits with sun N·L only and no shadows, so it provides no validation of this section.
@@ -344,7 +360,7 @@ All numbers below are arithmetic from the design, not measurements.
 | Exact-ray tier worst case (1080p, every pixel smooth, 3 bounces) | 6.2 M rays |
 | Rejected alternative: C0 at about 1° resolution (about $200 \times 200$ bins) | About 5.2 B rays, about 42 GB |
 | SVO example (8 Mi leaves × 24 B) | 192 MiB |
-| Light-grid headers (64 × 32 × 64 × 8 B) | 1 MiB |
+| Light tree example (1 M lights, about 2 M nodes × 32 B) | About 64 MB |
 
 The prototype ran at about 15 fps in a browser on an Intel Core Ultra 5 integrated GPU (user-reported, not profiled). Its dominant cost is probably the caustic gather, evaluated up to 10 times per pixel in the fog march, which the froxel cache in Section 13 is meant to remove. SSPT cost depends on its own sampling and denoising settings and is not estimated here.
 
@@ -352,7 +368,7 @@ The prototype ran at about 15 fps in a browser on an Intel Core Ultra 5 integrat
 
 ## 8. Host Implementation (`ReflectionCascadeSystem.hpp` / `.cpp`)
 
-The C++ host manages toroidal clipmap snapping, dynamic-mover bounding spheres, indirect dispatch buffers, and ping-pong texture descriptors. `ReflectionCascadeFrameUBO` is the host-side mirror of `ReflectionCascadeUBO` in Section 9; keep the two layouts in sync. The SVO updates, light grid, and cache update list are not yet covered by this code.
+The C++ host manages toroidal clipmap snapping, dynamic-mover bounding spheres, indirect dispatch buffers, and ping-pong texture descriptors. `ReflectionCascadeFrameUBO` is the host-side mirror of `ReflectionCascadeUBO` in Section 9; keep the two layouts in sync. The SVO updates, light tree, and cache update list are not yet covered by this code.
 
 | Constant | Value | Field |
 | :--- | :--- | :--- |
@@ -935,7 +951,7 @@ Rather than separate hard-coded equations for water waves, fluted glass, curved 
 Given an evaluation point $\mathbf{x}$ (a surface hit, or a sample inside a medium) and a caster intersection $\mathbf{p}_s$ with normal $\mathbf{N}(\mathbf{p}_s)$ and curvature $\kappa(\mathbf{p}_s)$:
 
 - **Normal** steers the reverse-gather ray via `refract` or `reflect`. This covers macro-curved lenses and chalices as well as fluted or grooved glass.
-- **Curvature** scales flux density through the lensmaker Jacobian $G = 1 / \lvert 1 + d \cdot \kappa_{\text{opt}} \rvert$, per RGB channel (`ior + (ch - 1) * dispersion`), against the **world light grid** (Section 6.6) plus the global directional list.
+- **Curvature** scales flux density through the lensmaker Jacobian $G = 1 / \lvert 1 + d \cdot \kappa_{\text{opt}} \rvert$, per RGB channel (`ior + (ch - 1) * dispersion`), against lights importance-sampled from the **world light tree** (Section 6.6), plus the global directional list.
 - **Caster search is backend-neutral:** casters are found with `TraceClosest` along the light direction, using `surfaceMask` to select curved or refractive surfaces. The prototype did this by sphere-tracing its SDF, plus analytic tests for the water plane and fluted panel.
 - **Compound chaining:** each interface outputs a bent ray and a gain $G_1$; a second upstream caster multiplies in $G_2$, so water ripples warp the caustics of submerged glass.
 - **Off-screen persistence:** casters and lights live in world-space structures, so caustics stay active at screen edges even when the caster is off-screen.
@@ -960,7 +976,7 @@ Evaluates single-stage or two-stage cascaded caustics at any 3D point `recvPos`,
 | `pointLightPos`, `pointLightRadiance` | A single point light |
 | `hasSecondCaster`, `caster2Pos`, `caster2Normal`, `kappa2` | Optional stage-2 caster (for example water surface over a submerged orb); uses IOR 1.333 |
 
-**Differences from the prototype's version.** The prototype computed the exit normal from its scene representation at an estimated exit point (the listing approximates it with a sphere), scaled dispersion by 1.4, used lobe exponents of 18/14 for the sun and 16 for the point light (the listing uses 16 for both), and evaluated the water chain inside the function. The listing also takes one point light, while Section 13.1 calls for the light grid.
+**Differences from the prototype's version.** The prototype computed the exit normal from its scene representation at an estimated exit point (the listing approximates it with a sphere), scaled dispersion by 1.4, used lobe exponents of 18/14 for the sun and 16 for the point light (the listing uses 16 for both), and evaluated the water chain inside the function. The listing also takes one point light, while Section 13.1 calls for tree-sampled lights.
 
 ```slang
 // EvaluateBentLightCaustic.slang
@@ -1050,8 +1066,8 @@ float3 EvaluateBentLightCaustic(
 
 1. **SSPT is the screen-space stage.** No separate SSR pass and no Hi-Z extra. Define exit conditions (Section 2) and a thickness tolerance early, since they determine how much work lands in the world fallback.
 2. **One hit-lighting function everywhere.** Screen hits, SVO cache updates, and probe-ray hits must share the same BRDF, light model, and shadow source, or the screen edge will show a seam. Fade between screen and world results near the border.
-3. **Light rule.** Each light is explicit (light grid) or emissive geometry (RC), never both; visible lamps get `VisibleOnly` proxies in the SVO.
-4. **Budget the cache.** Fix a per-frame leaf update budget and profile it with GPU timestamp queries before tuning thresholds.
+3. **Light rule.** Each light is explicit (sun, dominant, or tree-sampled) or emissive geometry (RC), never both; visible lamps get `VisibleOnly` proxies in the SVO.
+4. **Budget the cache.** Fix a per-frame leaf update budget and the light sample count K, and profile both with GPU timestamp queries before tuning thresholds.
 5. **Roughness mapping.** Start with the Section 4.3 values and retune with SSPT in place.
 6. **Toroidal slice invalidation.** Whenever `snappedCoord != m_prevSnappedCoord` in `UpdateFrame`, flag the newly entered boundary plane (`x == 0` or `x == dims.x - 1`, and likewise for Y and Z) in `probeDemandMask`, so newly scrolled space is populated that same frame.
 7. **Backend per level.** Choose a trace backend per cascade level and verify that every caster, mirror, and refractive object exists in it.
@@ -1078,7 +1094,7 @@ A single-file WebGPU/WGSL sandbox implemented a subset of this design: three-lev
 | Camera-snapped toroidal clipmaps (12 → 36 → 120 m) | One fixed 9 × 5.8 × 9 m volume; all levels cover the same space |
 | Demand marking, compaction, indirect dispatch | Every C0 probe traced every frame; C1/C2 update on alternating checkerboard halves |
 | Backend-neutral tracing interface | Hand-written analytic SDF called directly |
-| Hit lighting from the SVO cache and light grid | Sun N·L and a few hard-coded emitters, no shadows |
+| Hit lighting from the SVO cache and light tree | Sun N·L and a few hard-coded emitters, no shadows |
 | Multi-bounce through the cache and RC | None in the cascades; 3 per-pixel bounces for sharp mirrors only |
 | Per-vertex mesh curvature bake | 3D curvature volume baked from the SDF |
 | $E(\mathbf{x})$ cached in a froxel volume | Evaluated directly, about 10 times per pixel |
@@ -1103,7 +1119,7 @@ A single-file WebGPU/WGSL sandbox implemented a subset of this design: three-lev
 
 1. **Off-screen lighting (Section 6) is untested.** Open questions: cache latency, leaking at coarse leaf sizes, a good leaf update budget, and stability of the cache-to-RC feedback loop.
 2. **SVO pipeline.** Not specified: building it from meshes, the rule for variable leaf size, GPU updates for moving or skinned geometry, and memory behavior when the camera moves fast.
-3. **World light grid.** Not specified: per-cell caps, the global-list limit, and behavior with very large light counts.
+3. **World light tree.** Not specified: the build and refit algorithm, the contribution estimate used to choose children, the value of K, how on-screen direct lighting combines Forward+ tile lists with stochastic sampling (or replaces them), and the reuse and denoising scheme.
 4. **SSPT details** are outside this document: sampling, thickness heuristic, denoiser, and temporal reuse. Only the hand-off contract in Section 2 is defined.
 5. **Glossy lookups from C1/C2 omit the near segment.** Cascade texels are stored merged, so a C1 texel contains only radiance from its interval start (1.5 m) outward, and a C2 texel only from 6 m outward. Near geometry is therefore missing from glossy reads at higher cascades. Options: keep unmerged C0 interval data, or let the SSPT and exact-ray stages cover the near field.
 6. **Diffuse view details.** Solid-angle weights, the optional per-probe SH reduction, and light-leak behavior through thin walls are not specified.
@@ -1120,7 +1136,7 @@ A single-file WebGPU/WGSL sandbox implemented a subset of this design: three-lev
 14. **Index-space mismatch.** `probeDemandMask` is indexed by physical toroidal texel, while `TraceAndMergeCascade` decodes `activeProbeList` as logical indices (10 bits per axis). The compaction pass must convert.
 15. **Upper-cascade lookup arguments.** `SampleToroidalCascade(upperCascadeTex, upperLvl, probeWorldPos, rayDir, rayDir, 0.2)` passes `rayDir` as the G-Buffer normal, so plane-distance rejection uses the ray direction; the function's `roughness` parameter is never used.
 16. **Unused uploads.** `maxMirrorBounces` and the global roughness bias are written by the host but read by no provided shader.
-17. **Light list vs. signature.** `EvaluateBentLightCaustic` takes one sun and one point light, while Section 13.1 calls for the light grid.
+17. **Light list vs. signature.** `EvaluateBentLightCaustic` takes one sun and one point light, while Section 13.1 calls for tree-sampled lights.
 
 **Tuning values**
 
