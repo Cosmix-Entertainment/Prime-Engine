@@ -31,6 +31,13 @@ formatted = now.strftime("%Y-%m-%d_%H:%M:%S")
 
 file_name = "logs/" + formatted + ".log"
 
+# logs/ is gitignored, so a FRESH CLONE has no such directory - and touch()
+# below then dies with FileNotFoundError before a single file is compiled. That
+# made a clone unbuildable, which the clone-to-/tmp proof caught. Create the
+# directory first; parents=True covers a clone that also lacks the repo root
+# (harmless, just makes this one call self-sufficient).
+Path("logs").mkdir(parents=True, exist_ok=True)
+
 log_path = Path(file_name).resolve()
 log_path.touch()
 
