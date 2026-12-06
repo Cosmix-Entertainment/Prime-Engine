@@ -16,7 +16,7 @@ int main() {
     if (Prime::Kinetic::Exposed* win = Prime::Kinetic::C::gI().GetHandles().resolve(window)) {
         win->SetProperty("Title", std::string("Viewport"));
         win->Call("SetSize", 2560, 1440);
-        win->Call("SetFullScreen", true);
+        win->Call("SetFullScreen", false);
         
     }
 

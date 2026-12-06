@@ -10,6 +10,22 @@ import logging
 
 import platform
 
+import argparse
+
+# ---- --WithExecute ---------------------------------------------------------
+# Build only, or build and then run. Build-only is the shape a build JOB needs:
+# without it the engine starts at the end of the build and loops until its
+# window closes, so a plain `python3 PBS/PBS.py` never exits on its own and the
+# job supervising it gets killed - with the exit code lost and the stdout file
+# empty, because Python block-buffers stdout to a file.
+#
+# With the flag, ONE command builds and runs and everything lands in ONE log, in
+# order: the build lines, then the engine's. Running the two separately splits
+# the log across two timestamped files and the run can pick up a stale binary.
+arguments = argparse.ArgumentParser(description="Prime's Build System")
+arguments.add_argument("--WithExecute", action="store_true")
+args = arguments.parse_args()
+
 # Static SDL is not self-contained: it dlopens libwayland-client and libdecor at
 # runtime, and its own objects reference -ldl/-lpthread/-lm. These come AFTER
 # libSDL3.a on the link line (see BUILD PHASE 2) so the archive can resolve first.
@@ -422,8 +438,13 @@ else:
     error = 1
 
 if error == 0:
-    output("Starting Engine Within (DEBUG) Mode")
+    # Only run the engine when asked. Without --WithExecute the script ENDS
+    # here, so a build job returns on its own with the compile exit code intact
+    # and no supervisor has to kill it.
+    if args.WithExecute:
+        output("Starting Engine Within (DEBUG) Mode")
 
-    run(['./bin/PrimeEngine'], f"{file_name}")
+        engine_code = run(['./bin/PrimeEngine'], file_name)
+        output(f"Engine Exited With Code {engine_code}")
 else:
     output("Error Compiling")
