@@ -126,6 +126,7 @@ namespace Prime::Atmosphere {
             nri::PipelineLayout* pipelineLayout = nullptr;
             nri::Pipeline* trianglePipeline = nullptr;
             bool pipelineTried = false;   // one attempt, success or not
+            bool compositeTried = false;  // ditto, for the composite resources
 
             // ---- DEPTH -------------------------------------------------------
             // The depth plane the frame is tested against. A swapchain gives
@@ -137,6 +138,37 @@ namespace Prime::Atmosphere {
             // every resize, together with the swapchain.
             nri::Texture* depthTexture = nullptr;
             nri::Descriptor* depthView = nullptr;
+
+            // ---- COLOUR TARGET -------------------------------------------------
+            // The scene no longer draws straight into a swapchain image. It draws
+            // into THIS, and a final pass copies it to the swapchain image. That
+            // is the point the engine stops being welded to the window: a pass
+            // writes to a target, and a later pass consumes it. Render-textures,
+            // post effects, camera stacking and UI all need exactly that shape,
+            // and this is its first instance.
+            //
+            // TWO views over one texture, because a texture cannot be both an
+            // attachment and a shader resource at once: colourView is the render
+            // target, colourSampleView is what the composite pass reads. A
+            // barrier between the two passes moves the texture from one to the
+            // other.
+            //
+            // Made in CreateCompositeResources, not CreateSwapChain, because its
+            // FORMAT has to come from a real swapchain image - the surface picks
+            // it and a mismatched attachment is rejected. Size-bound like the
+            // swapchain all the same, so destroyed and re-made with it.
+            nri::Texture* colourTexture = nullptr;
+            nri::Descriptor* colourView = nullptr;
+            nri::Descriptor* colourSampleView = nullptr;
+
+            // The sampler and descriptor set the composite pass binds. One per
+            // surface: the set points at colourSampleView, so it is re-made
+            // whenever the target is.
+            nri::Descriptor* compositeSampler = nullptr;
+            nri::DescriptorPool* compositePool = nullptr;
+            nri::DescriptorSet* compositeSet = nullptr;
+            nri::PipelineLayout* compositeLayout = nullptr;
+            nri::Pipeline* compositePipeline = nullptr;
         };
         std::unordered_map<void*, Surface> surfaces;
 
@@ -150,6 +182,17 @@ namespace Prime::Atmosphere {
         // image. Called once, lazily, from PresentWindow - a pipeline needs the
         // format, and the format only exists once a swapchain image does.
         bool CreateTrianglePipeline(Surface& s, const nri::Texture* image);
+
+        // ---- COMPOSITE -----------------------------------------------------
+        // Builds the colour target, its two views, the sampler, the descriptor
+        // set and the composite pipeline. Called once per target lifetime, from
+        // the first frame that gets far enough to know the image format.
+        bool CreateCompositeResources(Surface& s, const nri::Texture* image);
+
+        // The final pass: sample the colour target onto the swapchain image.
+        // Between it and the scene pass sits the barrier that makes the target
+        // readable - see PresentWindow.
+        void RecordComposite(Surface& s, uint32_t textureIndex, const nri::Texture* image);
 
         // Rebuilds a stale swapchain. OUT_OF_DATE is not a one-off: once the
         // window manager applies a size change, EVERY frame is out of date until
