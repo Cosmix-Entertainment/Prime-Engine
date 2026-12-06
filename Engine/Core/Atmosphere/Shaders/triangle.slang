@@ -20,15 +20,23 @@ struct VSOut {
 VSOut vsMain(uint id : SV_VertexID) {
     // Clip space, so no matrices yet. Counter-clockwise, which is the winding
     // the pipeline is configured to keep.
+    //
+    // WHICH WAY IS UP: Vulkan clip space has +y pointing DOWN. NRI negates the
+    // viewport height to flip that (originBottomLeft = false), because this
+    // engine is right-handed and y-up - so the flip and the convention cancel,
+    // and POSITIVE y here is the TOP of the window, NEGATIVE y the bottom.
+    // These corners were first written the other way round, which drew the
+    // triangle point-down: one apex at -0.7 on the floor and both base corners
+    // at +0.6 in the air. Apex is +0.7 now, base on the floor.
     static const float2 corners[3] = {
-        float2( 0.0, -0.7),   // bottom
-        float2( 0.7,  0.6),   // right
-        float2(-0.7,  0.6)    // left
+        float2( 0.0,  0.7),   // apex, top
+        float2(-0.7, -0.6),   // bottom left
+        float2( 0.7, -0.6)    // bottom right
     };
     static const float3 colours[3] = {
-        float3(1.0, 0.0, 0.0),   // red
-        float3(0.0, 1.0, 0.0),   // green
-        float3(0.0, 0.0, 1.0)    // blue
+        float3(1.0, 0.0, 0.0),   // red   - apex
+        float3(0.0, 0.0, 1.0),   // blue  - bottom left
+        float3(0.0, 1.0, 0.0)    // green - bottom right
     };
 
     VSOut o;

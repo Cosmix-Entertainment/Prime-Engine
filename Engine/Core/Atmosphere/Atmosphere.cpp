@@ -373,6 +373,12 @@ namespace Prime::Atmosphere {
         rasterization.fillMode = nri::FillMode::SOLID;
         // Nothing is culled: the triangle's winding should not be able to make
         // the very first draw invisible if it is wrong.
+        //
+        // MEASURED, so this is a choice and not a guess: with cullMode BACK and
+        // frontCounterClockwise true the triangle still drew, identical bbox
+        // (1792x935+384+217), so it does wind counter-clockwise in framebuffer
+        // space and culling can be turned on later without flipping anything.
+        // NONE stays for now because the first draw should be un-losable.
         rasterization.cullMode = nri::CullMode::NONE;
         rasterization.frontCounterClockwise = true;
 
