@@ -126,6 +126,17 @@ namespace Prime::Atmosphere {
             nri::PipelineLayout* pipelineLayout = nullptr;
             nri::Pipeline* trianglePipeline = nullptr;
             bool pipelineTried = false;   // one attempt, success or not
+
+            // ---- DEPTH -------------------------------------------------------
+            // The depth plane the frame is tested against. A swapchain gives
+            // colour images only, so this texture is OWNED here - and that is
+            // the first half of a render target: the frame no longer draws into
+            // something the swapchain handed us.
+            //
+            // Size-bound like the swapchain, so it is destroyed and re-made on
+            // every resize, together with the swapchain.
+            nri::Texture* depthTexture = nullptr;
+            nri::Descriptor* depthView = nullptr;
         };
         std::unordered_map<void*, Surface> surfaces;
 

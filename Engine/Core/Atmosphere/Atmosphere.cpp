@@ -312,6 +312,74 @@ namespace Prime::Atmosphere {
             s.frameValue = 0;
         }
 
+        // ---- DEPTH TEXTURE -------------------------------------------------
+        // A swapchain gives colour images only, so the depth plane has to be
+        // OWNED here. This is the point where the frame stops drawing purely
+        // into something the swapchain handed us, and starts being a render
+        // target in its own right.
+        //
+        // Committed, not CreateTexture: a committed texture allocates its own
+        // DEVICE memory, so there is no separate memory/bind step to get wrong.
+        //
+        // D32_SFLOAT is a depth-only format (no stencil), which is all this
+        // needs - stencil would cost a whole plane for nothing.
+        nri::TextureDesc depthDesc = {};
+        depthDesc.type = nri::TextureType::TEXTURE_2D;
+        depthDesc.usage = nri::TextureUsageBits::DEPTH_STENCIL_ATTACHMENT;
+        depthDesc.format = nri::Format::D32_SFLOAT;
+        depthDesc.width = (nri::Dim_t)width;
+        depthDesc.height = (nri::Dim_t)height;
+        depthDesc.mipNum = 1;
+        depthDesc.layerNum = 1;
+        depthDesc.sampleNum = 1;
+
+        if (core.CreateCommittedTexture(*device, nri::MemoryLocation::DEVICE, 0.0f,
+                                        depthDesc, s.depthTexture) != nri::Result::SUCCESS) {
+            OS::IO::O::log("Atmosphere", "CreateSwapChain", "depth texture failed");
+            core.DestroyCommandBuffer(s.commandBuffer);
+            core.DestroyCommandAllocator(s.commandAllocator);
+            if (s.frameFence) core.DestroyFence(s.frameFence);
+            swapChainApi.DestroySwapChain(s.swapChain);
+            core.DestroyFence(s.acquireSemaphore);
+            core.DestroyFence(s.releaseSemaphore);
+            s.depthTexture = nullptr;
+            // The view is made from the texture, so if the texture failed there
+            // must be no view left pointing at freed memory.
+            s.depthView = nullptr;
+            s.commandBuffer = nullptr;
+            s.commandAllocator = nullptr;
+            s.acquireSemaphore = s.releaseSemaphore = nullptr;
+            s.swapChain = nullptr;
+            return false;
+        }
+
+        // The view is what the render pass actually attaches. DEPTH_STENCIL_ATTACHMENT
+        // view type and the DEPTH plane, matching the texture's usage and format.
+        nri::TextureViewDesc depthViewDesc = {};
+        depthViewDesc.texture = s.depthTexture;
+        depthViewDesc.type = nri::TextureView::DEPTH_STENCIL_ATTACHMENT;
+        depthViewDesc.format = nri::Format::D32_SFLOAT;
+        depthViewDesc.mipNum = 1;
+        depthViewDesc.layerNum = 1;
+        depthViewDesc.planes = nri::PlaneBits::DEPTH;
+        if (core.CreateTextureView(depthViewDesc, s.depthView) != nri::Result::SUCCESS) {
+            OS::IO::O::log("Atmosphere", "CreateSwapChain", "depth view failed");
+            core.DestroyTexture(s.depthTexture);
+            core.DestroyCommandBuffer(s.commandBuffer);
+            core.DestroyCommandAllocator(s.commandAllocator);
+            if (s.frameFence) core.DestroyFence(s.frameFence);
+            swapChainApi.DestroySwapChain(s.swapChain);
+            core.DestroyFence(s.acquireSemaphore);
+            core.DestroyFence(s.releaseSemaphore);
+            s.depthTexture = nullptr;
+            s.depthView = nullptr;
+            s.commandBuffer = nullptr;
+            s.commandAllocator = nullptr;
+            s.acquireSemaphore = s.releaseSemaphore = nullptr;
+            s.swapChain = nullptr;
+            return false;
+        }
+
         s.width = width;
         s.height = height;
         OS::IO::O::log("Atmosphere", "CreateSwapChain", "Swapchain %ux%u", width, height);
@@ -395,8 +463,23 @@ namespace Prime::Atmosphere {
         nri::OutputMergerDesc outputMerger = {};
         outputMerger.colors = &colour;
         outputMerger.colorNum = 1;
-        // No depth attachment yet: this draw does not test depth.
-        outputMerger.depthStencilFormat = nri::Format::UNKNOWN;
+        // ---- DEPTH STATE ---------------------------------------------------
+        // LESS keeps the fragment whose z is SMALLER, which in this engine's
+        // clip space is the NEARER one, so the near triangle wins where the two
+        // overlap. write = true is what actually records the depth: with it off
+        // the test would read a buffer nothing ever filled.
+        //
+        // boundsTest is off - it needs CmdSetDepthBounds and there is no reason
+        // to clip a band yet.
+        outputMerger.depth = {};
+        outputMerger.depth.compareOp = nri::CompareOp::LESS;
+        outputMerger.depth.write = true;
+        outputMerger.depth.boundsTest = false;
+        // Must match the depth texture and the attachment view made in
+        // CreateSwapChain. UNKNOWN here would mean "no depth at all", and the
+        // pipeline would be built for a colour-only pass while the render pass
+        // attaches a depth plane - rejected as a mismatch.
+        outputMerger.depthStencilFormat = nri::Format::D32_SFLOAT;
 
         nri::GraphicsPipelineDesc desc = {};
         desc.pipelineLayout = s.pipelineLayout;
@@ -466,6 +549,13 @@ namespace Prime::Atmosphere {
             view = nullptr;
         }
 
+        // The depth plane: view before texture, for the same reason as above -
+        // a view points at a texture and must not outlive it.
+        if (s.depthView) core.DestroyDescriptor(s.depthView);
+        if (s.depthTexture) core.DestroyTexture(s.depthTexture);
+        s.depthView = nullptr;
+        s.depthTexture = nullptr;
+
         // Recording objects next, in reverse of how they were made: the buffer
         // was made from the allocator, so it is destroyed first.
         if (s.commandBuffer) core.DestroyCommandBuffer(s.commandBuffer);
@@ -507,6 +597,16 @@ namespace Prime::Atmosphere {
             if (view) core.DestroyDescriptor(view);
             view = nullptr;
         }
+
+        // The depth plane is size-bound too, so it goes with the swapchain. It
+        // MUST be freed before CreateSwapChain below, which overwrites
+        // s.depthTexture with a new one - otherwise the old texture is lost and
+        // leaks on every single resize.
+        if (s.depthView) core.DestroyDescriptor(s.depthView);
+        if (s.depthTexture) core.DestroyTexture(s.depthTexture);
+        s.depthView = nullptr;
+        s.depthTexture = nullptr;
+
         if (s.swapChain) swapChainApi.DestroySwapChain(s.swapChain);
         if (s.acquireSemaphore) core.DestroyFence(s.acquireSemaphore);
         if (s.releaseSemaphore) core.DestroyFence(s.releaseSemaphore);
@@ -688,9 +788,22 @@ namespace Prime::Atmosphere {
         colour.storeOp = nri::StoreOp::STORE;
         colour.clearValue.color.f = { s.r, s.g, s.b, 1.0f };
 
+        // ---- DEPTH ATTACHMENT ----------------------------------------------
+        // CLEARED TO 1.0, which is the FAR plane in this engine's depth range
+        // (0 near .. 1 far). Every fragment drawn is nearer than 1.0, so it
+        // passes the LESS test - with the buffer cleared to 0 instead, nothing
+        // would ever draw. STORE keeps it, so a later pass can read it.
+        nri::AttachmentDesc depth = {};
+        depth.descriptor = s.depthView;
+        depth.loadOp = nri::LoadOp::CLEAR;
+        depth.storeOp = nri::StoreOp::STORE;
+        depth.clearValue.depthStencil.depth = 1.0f;
+        depth.clearValue.depthStencil.stencil = 0;
+
         nri::RenderingDesc rendering = {};
         rendering.colors = &colour;
         rendering.colorNum = 1;
+        rendering.depth = depth;
         core.CmdBeginRendering(*s.commandBuffer, rendering);
 
         // The draw itself, inside the rendering scope so it lands in this
@@ -740,7 +853,10 @@ namespace Prime::Atmosphere {
             core.CmdSetScissors(*s.commandBuffer, &scissor, 1);
 
             nri::DrawDesc draw = {};
-            draw.vertexNum = 3;
+            // SIX vertices, not three: two triangles, one near and one far, so
+            // the depth test has something to actually decide. One triangle
+            // cannot show depth - whichever drew second would simply win.
+            draw.vertexNum = 6;
             draw.instanceNum = 1;
             core.CmdDraw(*s.commandBuffer, draw);
         }
@@ -755,7 +871,10 @@ namespace Prime::Atmosphere {
         // ---- submit -------------------------------------------------------
         nri::FenceSubmitDesc wait = {};
         wait.fence = s.acquireSemaphore;
-        wait.stages = nri::StageBits::COLOR_ATTACHMENT;
+        // BOTH attachment stages, not just colour: the frame now writes depth as
+        // well, so the acquire has to be waited at the depth stage too or the
+        // depth writes can start before the image is actually ours.
+        wait.stages = nri::StageBits::COLOR_ATTACHMENT | nri::StageBits::DEPTH_STENCIL_ATTACHMENT;
 
         nri::FenceSubmitDesc signal[2] = {};
         signal[0].fence = s.releaseSemaphore;       // present waits on this
