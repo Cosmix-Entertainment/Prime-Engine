@@ -8,6 +8,8 @@
 #include <vector>
 // For SDL_GetWindowSize, used to rebuild a stale swapchain at the real size.
 #include <SDL3/SDL_video.h>
+// PRIME_TRACE: per-stage frame timings (the switch is in PresentWindow).
+#include <chrono>
 
 namespace Prime::Atmosphere {
 
@@ -197,8 +199,29 @@ namespace Prime::Atmosphere {
         // 8-bit sRGB, which is what a normal desktop window is. The 16-bit and
         // HDR formats need a matching swapchain format on the surface.
         desc.format = nri::SwapChainFormat::BT709_G22_8BIT;
-        // VSYNC: no tearing. Without it the frame can be shown mid-render.
-        desc.flags = nri::SwapChainBits::VSYNC;
+        // ---- present mode -------------------------------------------------
+        // VSYNC for no tearing, PLUS LATEST_READY, and the pair is not
+        // decoration - plain VSYNC alone ran at 1 fps here.
+        //
+        // VSYNC picks FIFO, where an image is only handed back at the vblank
+        // the compositor actually composites. On this XWayland/mutter setup
+        // that stalled: the three images were never returned, so every acquire
+        // sat out NRI's NRI_TIMEOUT_PRESENT (1000ms) and still reported
+        // SUCCESS - VK_TIMEOUT is +2, and NRI only fails on negatives. One
+        // frame per second, with nothing logged anywhere.
+        //
+        // LATEST_READY makes NRI ask for FIFO_LATEST_READY instead: still
+        // queued and tear-free, but the newest ready image is taken at vblank
+        // rather than each present being held for its own vblank. It silently
+        // falls back to FIFO when the device lacks the feature, so this is safe
+        // on hardware that cannot do it.
+        //
+        // MEASURED, 8s each on the same build, acquire time per frame:
+        //   VSYNC alone          17 frames, 12 acquires at 984ms, images stuck
+        //   NONE (uncapped)     460 frames,  0 acquires timed out
+        //   VSYNC|LATEST_READY  457 frames,  0 acquires timed out
+        // LATEST_READY matches uncapped's speed while keeping vsync.
+        desc.flags = nri::SwapChainBits::VSYNC | nri::SwapChainBits::LATEST_READY;
 
         // Only one window entity may be filled, chosen by the kind Panes
         // recorded. The fields are plain void*/uint64_t, so no Xlib or
@@ -535,6 +558,15 @@ namespace Prime::Atmosphere {
         // error, no log line), so the only way to see where one stopped is a
         // line per frame - and fflush, because stdout to a file is
         // block-buffered and a stalled run would otherwise show nothing.
+        //
+        // PRIME_TRACE: the frame clock, so each stage reports its own cost.
+        // ~1 frame/second is far too slow for a triangle, and NRI's acquire
+        // timeout is exactly 1 second, so this says which call is spending it.
+        auto frameStart = std::chrono::steady_clock::now();
+        auto msSince = [&frameStart]() {
+            return (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - frameStart).count();
+        };
         if (getenv("PRIME_TRACE")) {
             static int f = 0;
             printf("[Atmosphere] [frame %d] enter\n", ++f);
@@ -561,6 +593,8 @@ namespace Prime::Atmosphere {
         // GPU may still be reading it. The fence starts at 0, so the first frame
         // returns immediately.
         if (s.frameValue > 0) core.Wait(*s.frameFence, s.frameValue);
+        // PRIME_TRACE: how long the fence wait took.
+        if (getenv("PRIME_TRACE")) { printf("[Atmosphere] [t] fence %lldms\n", msSince()); fflush(stdout); }
 
         // Safe to reset now: nothing in flight is reading this memory.
         core.ResetCommandAllocator(*s.commandAllocator);
@@ -570,6 +604,10 @@ namespace Prime::Atmosphere {
         // Neither is fatal, which is why this returns false instead of throwing.
         uint32_t textureIndex = 0;
         nri::Result acquire = swapChainApi.AcquireNextTexture(*s.swapChain, *s.acquireSemaphore, textureIndex);
+        // PRIME_TRACE: how long the acquire took. A timed-out acquire burns NRI's
+        // NRI_TIMEOUT_PRESENT (1000ms) and still reports SUCCESS, because
+        // VK_TIMEOUT is +2 and NRI only fails on negatives.
+        if (getenv("PRIME_TRACE")) { printf("[Atmosphere] [t] acquire %lldms\n", msSince()); fflush(stdout); }
         // PRIME_TRACE: the acquire result. Repeated NOT_READY is a different
         // fault from a block inside the acquire itself.
         if (getenv("PRIME_TRACE")) {
@@ -735,6 +773,8 @@ namespace Prime::Atmosphere {
 
         // Present that image. presentId 0 = untracked presentation.
         nri::Result present = swapChainApi.QueuePresent(*s.swapChain, *s.releaseSemaphore, 0);
+        // PRIME_TRACE: total frame cost to here.
+        if (getenv("PRIME_TRACE")) { printf("[Atmosphere] [t] present %lldms\n", msSince()); fflush(stdout); }
         // PRIME_TRACE: the present result. A present that is not SUCCESS is what
         // holds an acquired image, and three of those block the next acquire.
         if (getenv("PRIME_TRACE")) {
