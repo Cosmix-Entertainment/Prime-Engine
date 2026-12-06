@@ -501,10 +501,13 @@ namespace Prime::Atmosphere {
 
         // The pipeline was built against the OLD format. The format does not
         // change with size, but it is cheap to be certain rather than assume.
-        if (s.pipelineLayout) core.DestroyPipelineLayout(s.pipelineLayout);
+        // PIPELINE FIRST, then the layout it holds a reference to - the same
+        // order DetachWindow uses. Reversed, the layout is freed while still
+        // referenced.
         if (s.trianglePipeline) core.DestroyPipeline(s.trianglePipeline);
-        s.pipelineLayout = nullptr;
+        if (s.pipelineLayout) core.DestroyPipelineLayout(s.pipelineLayout);
         s.trianglePipeline = nullptr;
+        s.pipelineLayout = nullptr;
         s.pipelineTried = false;
 
         OS::IO::O::log("Atmosphere", "RebuildSwapChain", "Rebuilt at %dx%d", width, height);
@@ -526,6 +529,17 @@ namespace Prime::Atmosphere {
         auto it = surfaces.find(window);
         if (it == surfaces.end()) return false;
         Surface& s = it->second;
+
+        // PRIME_TRACE: per-frame marker, flushed. Gated separately from
+        // PRIME_PIXELS so a pixel proof stays quiet. A stall is silent (no
+        // error, no log line), so the only way to see where one stopped is a
+        // line per frame - and fflush, because stdout to a file is
+        // block-buffered and a stalled run would otherwise show nothing.
+        if (getenv("PRIME_TRACE")) {
+            static int f = 0;
+            printf("[Atmosphere] [frame %d] enter\n", ++f);
+            fflush(stdout);
+        }
 
         // ---- follow the window size ----------------------------------------
         // The surface does NOT always report OUT_OF_DATE for a size change. It
@@ -556,6 +570,13 @@ namespace Prime::Atmosphere {
         // Neither is fatal, which is why this returns false instead of throwing.
         uint32_t textureIndex = 0;
         nri::Result acquire = swapChainApi.AcquireNextTexture(*s.swapChain, *s.acquireSemaphore, textureIndex);
+        // PRIME_TRACE: the acquire result. Repeated NOT_READY is a different
+        // fault from a block inside the acquire itself.
+        if (getenv("PRIME_TRACE")) {
+            printf("[Atmosphere] [acquire] result=%d image=%u s=%ux%u\n",
+                   (int)acquire, textureIndex, s.width, s.height);
+            fflush(stdout);
+        }
         // OUT_OF_DATE means the surface changed size and the swapchain must be
         // rebuilt; NOT_READY means try again next frame. Neither is fatal.
         if (acquire == nri::Result::OUT_OF_DATE) {
@@ -568,13 +589,22 @@ namespace Prime::Atmosphere {
             return false;
         }
 
-        // A colour attachment needs a VIEW, and the swapchain hands out
-        // textures. Make one per image, once, and keep it - creating a view per
-        // frame would be wasted work.
-        if (textureIndex >= 8) return false;
+        // ---- FROM HERE THE IMAGE IS ACQUIRED --------------------------------
+        // An acquired image is not given back to the swapchain until it is
+        // presented, and acquireSemaphore stays signalled until a submit waits
+        // on it. So ANY early return from here holds BOTH: with three images,
+        // three such returns and the next acquire blocks forever inside
+        // AcquireNextImage2KHR (wchan drm_syncobj_array_wait_timeout) with no
+        // error anywhere - a silently frozen window. Measured: a stall with 0
+        // presents after the startup rebuilds.
+        //
+        // Nothing here releases them, so every bail below rebuilds the
+        // swapchain, which destroys the images and the semaphores together.
+        // Rare paths, so the cost of a rebuild does not matter.
+        if (textureIndex >= 8) { RebuildSwapChain(s, window); return false; }
         uint32_t textureNum = 0;
         const nri::Texture* const* textures = swapChainApi.GetSwapChainTextures(*s.swapChain, textureNum);
-        if (textureIndex >= textureNum) return false;
+        if (textureIndex >= textureNum) { RebuildSwapChain(s, window); return false; }
 
         if (!s.imageViews[textureIndex]) {
             nri::TextureViewDesc viewDesc = {};
@@ -586,6 +616,7 @@ namespace Prime::Atmosphere {
             if (core.CreateTextureView(viewDesc, s.imageViews[textureIndex]) != nri::Result::SUCCESS) {
                 OS::IO::O::log("Atmosphere", "PresentWindow", "CreateTextureView failed");
                 s.imageViews[textureIndex] = nullptr;
+                RebuildSwapChain(s, window);
                 return false;
             }
         }
@@ -704,6 +735,12 @@ namespace Prime::Atmosphere {
 
         // Present that image. presentId 0 = untracked presentation.
         nri::Result present = swapChainApi.QueuePresent(*s.swapChain, *s.releaseSemaphore, 0);
+        // PRIME_TRACE: the present result. A present that is not SUCCESS is what
+        // holds an acquired image, and three of those block the next acquire.
+        if (getenv("PRIME_TRACE")) {
+            printf("[Atmosphere] [present] result=%d image=%u\n", (int)present, textureIndex);
+            fflush(stdout);
+        }
         // OUT_OF_DATE here means the surface went stale between the acquire and
         // the present. The frame is already submitted and the acquire semaphore
         // consumed, so a rebuild (which waits the queue idle) is safe.
