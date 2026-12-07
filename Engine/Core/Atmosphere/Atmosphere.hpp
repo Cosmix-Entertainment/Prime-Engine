@@ -52,7 +52,24 @@ namespace Prime::Atmosphere {
     // One frame on that window: acquire a swapchain image and present it.
     // Returns false on OUT_OF_DATE (resize) or NOT_READY, which the caller
     // handles by retrying rather than treating as fatal.
-    bool PresentWindow(void* window);
+    //
+    // targetId 0 means the window's OWN target - the default, and what every
+    // existing caller gets. Any other id is a RenderTexture the frame renders
+    // into first and then composites onto the window, so a camera stack or a
+    // post chain can own its destination instead of the window owning it.
+    bool PresentWindow(void* window, uint64_t targetId = 0);
+
+    // ---- targets --------------------------------------------------------
+    // A target is a place to render. It owns its colour and depth planes and
+    // everything that draws into them, so nothing outside Atmosphere has to
+    // know what a target is made of.
+    //
+    // Returns 0 on failure. Resources are made LAZILY on the first frame that
+    // presents to the target, because the format has to come from a real
+    // swapchain image (the surface picks it; a mismatched attachment is
+    // rejected).
+    uint64_t CreateTarget(uint32_t width, uint32_t height, float r, float g, float b);
+    void DestroyTarget(uint64_t targetId);
 
     private:
         static const uint32_t aDescriptionCount = 8;
@@ -75,6 +92,72 @@ namespace Prime::Atmosphere {
         // so not destroyed here.
         nri::Queue* queue = nullptr;
 
+        // ---- TARGET --------------------------------------------------------
+        // Everything a pass renders into, and everything that draws into it.
+        // A Surface (below) is a WINDOW; a Target is a PLACE TO RENDER. Keeping
+        // them apart is what lets a frame render somewhere other than the
+        // window: the target is chosen per frame, the window only receives the
+        // finished composite.
+        //
+        // The size and clear colour live here, not on the surface, because they
+        // are properties of the target - a RenderTexture keeps its own size no
+        // matter how the window is resized.
+        struct Target {
+            uint32_t width = 0, height = 0;
+            float r = 0.0f, g = 0.0f, b = 0.0f;
+
+            // Follows the window size each frame while true. True for a window's
+            // own target, false for a RenderTexture, which keeps its own size.
+            bool followWindow = false;
+
+            // Whether the colour/depth planes have been made. One attempt: a
+            // failure is not retried every frame. Reset by DestroyTargetResources.
+            bool resourcesTried = false;
+
+            // ---- DEPTH -------------------------------------------------------
+            // The depth plane the frame is tested against. A swapchain gives
+            // colour images only, so this texture is OWNED here - the frame no
+            // longer draws into something the swapchain handed us.
+            nri::Texture* depthTexture = nullptr;
+            nri::Descriptor* depthView = nullptr;
+
+            // ---- COLOUR ------------------------------------------------------
+            // The scene draws HERE, and a composite pass samples it onto the
+            // swapchain image.
+            //
+            // TWO views over one texture, because a texture cannot be both an
+            // attachment and a shader resource at once: colourView is the render
+            // target, colourSampleView is what the composite pass reads. A
+            // barrier between the passes moves the texture from one to the other.
+            //
+            // Made in CreateTargetResources, not CreateSwapChain, because the
+            // FORMAT has to come from a real swapchain image - the surface picks
+            // it and a mismatched attachment is rejected.
+            nri::Texture* colourTexture = nullptr;
+            nri::Descriptor* colourView = nullptr;
+            nri::Descriptor* colourSampleView = nullptr;
+
+            // The triangle pipeline, built once against THIS target's colour
+            // format. A pipeline is format-bound: a colour attachment of the
+            // wrong format is rejected, so it cannot be shared between targets.
+            nri::PipelineLayout* pipelineLayout = nullptr;
+            nri::Pipeline* trianglePipeline = nullptr;
+            bool pipelineTried = false;   // one attempt, success or not
+
+            // The sampler and descriptor set the composite pass binds. The set
+            // points at colourSampleView, so it is re-made whenever the target is.
+            nri::Descriptor* compositeSampler = nullptr;
+            nri::DescriptorPool* compositePool = nullptr;
+            nri::DescriptorSet* compositeSet = nullptr;
+            nri::PipelineLayout* compositeLayout = nullptr;
+            nri::Pipeline* compositePipeline = nullptr;
+            bool compositeTried = false;  // ditto, for the composite resources
+        };
+        // Keyed by id. Id 0 is the window's own target and is never in this map:
+        // it lives on the Surface so a plain window costs no extra lookup.
+        std::unordered_map<uint64_t, Target> targets;
+        uint64_t nextTargetId = 1;
+
         // One swapchain per window. Keyed by the SDL window pointer the caller
         // holds, because that is what it has to hand back.
         struct Surface {
@@ -94,9 +177,9 @@ namespace Prime::Atmosphere {
             uint64_t nativeWindow = 0;
             int nativeKind = 0;
 
-            // The colour this window is cleared to each frame. Stored at attach
-            // time so the clear does not have to reach back into Panes.
-            float r = 0.0f, g = 0.0f, b = 0.0f;
+            // This window's OWN target - id 0. Every window has one, and it is
+            // what a caller that never names a target renders into.
+            Target own;
 
             // Recording a frame needs somewhere to record it. Allocated once
             // per window, alongside the swapchain, and reused every frame -
@@ -118,57 +201,6 @@ namespace Prime::Atmosphere {
             // Frames that actually reached the compositor. Only used by the
             // PRIME_PIXELS proof, so it is not a frame counter for rendering.
             unsigned long long presented = 0;
-
-            // The triangle pipeline, built once per window against THIS
-            // window's swapchain format. A pipeline is format-bound: a colour
-            // attachment of the wrong format is rejected, so it cannot be
-            // shared between windows that might have different formats.
-            nri::PipelineLayout* pipelineLayout = nullptr;
-            nri::Pipeline* trianglePipeline = nullptr;
-            bool pipelineTried = false;   // one attempt, success or not
-            bool compositeTried = false;  // ditto, for the composite resources
-
-            // ---- DEPTH -------------------------------------------------------
-            // The depth plane the frame is tested against. A swapchain gives
-            // colour images only, so this texture is OWNED here - and that is
-            // the first half of a render target: the frame no longer draws into
-            // something the swapchain handed us.
-            //
-            // Size-bound like the swapchain, so it is destroyed and re-made on
-            // every resize, together with the swapchain.
-            nri::Texture* depthTexture = nullptr;
-            nri::Descriptor* depthView = nullptr;
-
-            // ---- COLOUR TARGET -------------------------------------------------
-            // The scene no longer draws straight into a swapchain image. It draws
-            // into THIS, and a final pass copies it to the swapchain image. That
-            // is the point the engine stops being welded to the window: a pass
-            // writes to a target, and a later pass consumes it. Render-textures,
-            // post effects, camera stacking and UI all need exactly that shape,
-            // and this is its first instance.
-            //
-            // TWO views over one texture, because a texture cannot be both an
-            // attachment and a shader resource at once: colourView is the render
-            // target, colourSampleView is what the composite pass reads. A
-            // barrier between the two passes moves the texture from one to the
-            // other.
-            //
-            // Made in CreateCompositeResources, not CreateSwapChain, because its
-            // FORMAT has to come from a real swapchain image - the surface picks
-            // it and a mismatched attachment is rejected. Size-bound like the
-            // swapchain all the same, so destroyed and re-made with it.
-            nri::Texture* colourTexture = nullptr;
-            nri::Descriptor* colourView = nullptr;
-            nri::Descriptor* colourSampleView = nullptr;
-
-            // The sampler and descriptor set the composite pass binds. One per
-            // surface: the set points at colourSampleView, so it is re-made
-            // whenever the target is.
-            nri::Descriptor* compositeSampler = nullptr;
-            nri::DescriptorPool* compositePool = nullptr;
-            nri::DescriptorSet* compositeSet = nullptr;
-            nri::PipelineLayout* compositeLayout = nullptr;
-            nri::Pipeline* compositePipeline = nullptr;
         };
         std::unordered_map<void*, Surface> surfaces;
 
@@ -178,21 +210,29 @@ namespace Prime::Atmosphere {
         bool CreateSwapChain(Surface& s, void* display, void* surface,
                              uint64_t x11Window, int kind, uint32_t width, uint32_t height);
 
-        // Builds the triangle pipeline against the format of one swapchain
-        // image. Called once, lazily, from PresentWindow - a pipeline needs the
-        // format, and the format only exists once a swapchain image does.
-        bool CreateTrianglePipeline(Surface& s, const nri::Texture* image);
+        // Builds a target's colour and depth planes and both colour views.
+        // Called lazily, once per target lifetime, from the first frame that
+        // renders into it - the format has to come from a real image.
+        bool CreateTargetResources(Target& t, const nri::Texture* image);
+
+        // Frees a target's resources. Order matters throughout: views before
+        // textures, pipeline before layout, set before pool.
+        void DestroyTargetResources(Target& t);
+
+        // Builds the triangle pipeline against the format of one target's colour
+        // plane. Called once, lazily - a pipeline needs the format.
+        bool CreateTrianglePipeline(Target& t, const nri::Texture* image);
 
         // ---- COMPOSITE -----------------------------------------------------
-        // Builds the colour target, its two views, the sampler, the descriptor
-        // set and the composite pipeline. Called once per target lifetime, from
-        // the first frame that gets far enough to know the image format.
-        bool CreateCompositeResources(Surface& s, const nri::Texture* image);
+        // Builds the sampler, the descriptor set and the composite pipeline.
+        // Called once per target lifetime, from the first frame that gets far
+        // enough to know the image format.
+        bool CreateCompositeResources(Target& t, const nri::Texture* image);
 
-        // The final pass: sample the colour target onto the swapchain image.
+        // The final pass: sample the target's colour onto the swapchain image.
         // Between it and the scene pass sits the barrier that makes the target
         // readable - see PresentWindow.
-        void RecordComposite(Surface& s, uint32_t textureIndex, const nri::Texture* image);
+        void RecordComposite(Surface& s, Target& t, uint32_t textureIndex, const nri::Texture* image);
 
         // Rebuilds a stale swapchain. OUT_OF_DATE is not a one-off: once the
         // window manager applies a size change, EVERY frame is out of date until

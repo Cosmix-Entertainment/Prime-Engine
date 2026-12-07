@@ -312,81 +312,182 @@ namespace Prime::Atmosphere {
             s.frameValue = 0;
         }
 
-        // ---- DEPTH TEXTURE -------------------------------------------------
-        // A swapchain gives colour images only, so the depth plane has to be
-        // OWNED here. This is the point where the frame stops drawing purely
-        // into something the swapchain handed us, and starts being a render
-        // target in its own right.
-        //
-        // Committed, not CreateTexture: a committed texture allocates its own
-        // DEVICE memory, so there is no separate memory/bind step to get wrong.
-        //
-        // D32_SFLOAT is a depth-only format (no stencil), which is all this
-        // needs - stencil would cost a whole plane for nothing.
+        // The swapchain tracks the window; the window's OWN target follows it.
+        // Target resources (depth and colour planes) are NOT made here any more:
+        // CreateTargetResources makes them lazily once a swapchain image exists,
+        // because their format has to come from that image.
+        s.width = width;
+        s.height = height;
+        s.own.width = width;
+        s.own.height = height;
+        s.own.followWindow = true;
+        OS::IO::O::log("Atmosphere", "CreateSwapChain", "Swapchain %ux%u", width, height);
+        return true;
+    }
+
+    // -----------------------------------------------------------------------
+    // A target's resources: its colour plane, its depth plane, and both colour
+    // views. Called LAZILY from the first frame that renders into the target.
+    //
+    // WHY LAZY: the colour format has to be the swapchain image's own. The
+    // surface picks that format (this driver picks RGBA8_UNORM, format 11) and a
+    // scene pipeline built against it is rejected if it attaches anything else.
+    // Taking the image's own format makes the match true by construction.
+    // -----------------------------------------------------------------------
+    bool C::CreateTargetResources(Target& t, const nri::Texture* image) {
+        nri::TextureDesc imageDesc = core.GetTextureDesc(*image);
+        nri::Format format = imageDesc.format;
+
+        // ---- DEPTH ---------------------------------------------------------
+        // D32_SFLOAT is depth-only (no stencil), which is all this needs -
+        // stencil would cost a whole plane for nothing.
         nri::TextureDesc depthDesc = {};
         depthDesc.type = nri::TextureType::TEXTURE_2D;
         depthDesc.usage = nri::TextureUsageBits::DEPTH_STENCIL_ATTACHMENT;
         depthDesc.format = nri::Format::D32_SFLOAT;
-        depthDesc.width = (nri::Dim_t)width;
-        depthDesc.height = (nri::Dim_t)height;
+        depthDesc.width = imageDesc.width;
+        depthDesc.height = imageDesc.height;
         depthDesc.mipNum = 1;
         depthDesc.layerNum = 1;
         depthDesc.sampleNum = 1;
 
         if (core.CreateCommittedTexture(*device, nri::MemoryLocation::DEVICE, 0.0f,
-                                        depthDesc, s.depthTexture) != nri::Result::SUCCESS) {
-            OS::IO::O::log("Atmosphere", "CreateSwapChain", "depth texture failed");
-            core.DestroyCommandBuffer(s.commandBuffer);
-            core.DestroyCommandAllocator(s.commandAllocator);
-            if (s.frameFence) core.DestroyFence(s.frameFence);
-            swapChainApi.DestroySwapChain(s.swapChain);
-            core.DestroyFence(s.acquireSemaphore);
-            core.DestroyFence(s.releaseSemaphore);
-            s.depthTexture = nullptr;
-            // The view is made from the texture, so if the texture failed there
-            // must be no view left pointing at freed memory.
-            s.depthView = nullptr;
-            s.commandBuffer = nullptr;
-            s.commandAllocator = nullptr;
-            s.acquireSemaphore = s.releaseSemaphore = nullptr;
-            s.swapChain = nullptr;
+                                        depthDesc, t.depthTexture) != nri::Result::SUCCESS) {
+            OS::IO::O::log("Atmosphere", "CreateTargetResources", "depth texture failed");
+            t.depthTexture = nullptr;
             return false;
         }
 
-        // The view is what the render pass actually attaches. DEPTH_STENCIL_ATTACHMENT
-        // view type and the DEPTH plane, matching the texture's usage and format.
         nri::TextureViewDesc depthViewDesc = {};
-        depthViewDesc.texture = s.depthTexture;
+        depthViewDesc.texture = t.depthTexture;
         depthViewDesc.type = nri::TextureView::DEPTH_STENCIL_ATTACHMENT;
         depthViewDesc.format = nri::Format::D32_SFLOAT;
         depthViewDesc.mipNum = 1;
         depthViewDesc.layerNum = 1;
         depthViewDesc.planes = nri::PlaneBits::DEPTH;
-        if (core.CreateTextureView(depthViewDesc, s.depthView) != nri::Result::SUCCESS) {
-            OS::IO::O::log("Atmosphere", "CreateSwapChain", "depth view failed");
-            core.DestroyTexture(s.depthTexture);
-            core.DestroyCommandBuffer(s.commandBuffer);
-            core.DestroyCommandAllocator(s.commandAllocator);
-            if (s.frameFence) core.DestroyFence(s.frameFence);
-            swapChainApi.DestroySwapChain(s.swapChain);
-            core.DestroyFence(s.acquireSemaphore);
-            core.DestroyFence(s.releaseSemaphore);
-            s.depthTexture = nullptr;
-            s.depthView = nullptr;
-            s.commandBuffer = nullptr;
-            s.commandAllocator = nullptr;
-            s.acquireSemaphore = s.releaseSemaphore = nullptr;
-            s.swapChain = nullptr;
+        if (core.CreateTextureView(depthViewDesc, t.depthView) != nri::Result::SUCCESS) {
+            OS::IO::O::log("Atmosphere", "CreateTargetResources", "depth view failed");
+            core.DestroyTexture(t.depthTexture);
+            t.depthTexture = nullptr;
+            t.depthView = nullptr;
             return false;
         }
 
-        s.width = width;
-        s.height = height;
-        OS::IO::O::log("Atmosphere", "CreateSwapChain", "Swapchain %ux%u", width, height);
+        // ---- COLOUR --------------------------------------------------------
+        // COLOR_ATTACHMENT for the scene pass, SHADER_RESOURCE for the composite.
+        // Both usages are declared up front - a Vulkan image cannot gain one later.
+        nri::TextureDesc colourDesc = {};
+        colourDesc.type = nri::TextureType::TEXTURE_2D;
+        colourDesc.usage = nri::TextureUsageBits::COLOR_ATTACHMENT
+                         | nri::TextureUsageBits::SHADER_RESOURCE;
+        colourDesc.format = format;
+        colourDesc.width = imageDesc.width;
+        colourDesc.height = imageDesc.height;
+        colourDesc.mipNum = 1;
+        colourDesc.layerNum = 1;
+        colourDesc.sampleNum = 1;
+
+        if (core.CreateCommittedTexture(*device, nri::MemoryLocation::DEVICE, 0.0f,
+                                        colourDesc, t.colourTexture) != nri::Result::SUCCESS) {
+            OS::IO::O::log("Atmosphere", "CreateTargetResources", "colour target failed");
+            core.DestroyDescriptor(t.depthView);
+            core.DestroyTexture(t.depthTexture);
+            t.depthView = nullptr;
+            t.depthTexture = nullptr;
+            t.colourTexture = nullptr;
+            return false;
+        }
+
+        nri::TextureViewDesc colourViewDesc = {};
+        colourViewDesc.texture = t.colourTexture;
+        colourViewDesc.type = nri::TextureView::COLOR_ATTACHMENT;
+        colourViewDesc.format = format;
+        colourViewDesc.mipNum = 1;
+        colourViewDesc.layerNum = 1;
+        colourViewDesc.planes = nri::PlaneBits::COLOR;
+        if (core.CreateTextureView(colourViewDesc, t.colourView) != nri::Result::SUCCESS) {
+            OS::IO::O::log("Atmosphere", "CreateTargetResources", "colour view failed");
+            core.DestroyTexture(t.colourTexture);
+            core.DestroyDescriptor(t.depthView);
+            core.DestroyTexture(t.depthTexture);
+            t.colourTexture = nullptr;
+            t.colourView = nullptr;
+            t.depthView = nullptr;
+            t.depthTexture = nullptr;
+            return false;
+        }
+
+        // The SAMPLING view, a second view over the same texture: one view cannot
+        // be both an attachment and a shader resource, and each pass uses its own.
+        nri::TextureViewDesc sampleViewDesc = {};
+        sampleViewDesc.texture = t.colourTexture;
+        sampleViewDesc.type = nri::TextureView::TEXTURE;
+        sampleViewDesc.format = format;
+        sampleViewDesc.mipNum = 1;
+        sampleViewDesc.layerNum = 1;
+        sampleViewDesc.planes = nri::PlaneBits::COLOR;
+        if (core.CreateTextureView(sampleViewDesc, t.colourSampleView) != nri::Result::SUCCESS) {
+            OS::IO::O::log("Atmosphere", "CreateTargetResources", "colour sample view failed");
+            core.DestroyDescriptor(t.colourView);
+            core.DestroyTexture(t.colourTexture);
+            core.DestroyDescriptor(t.depthView);
+            core.DestroyTexture(t.depthTexture);
+            t.colourTexture = nullptr;
+            t.colourView = nullptr;
+            t.colourSampleView = nullptr;
+            t.depthView = nullptr;
+            t.depthTexture = nullptr;
+            return false;
+        }
+
+        t.width = imageDesc.width;
+        t.height = imageDesc.height;
+        OS::IO::O::log("Atmosphere", "CreateTargetResources", "Target %ux%u (format %d)",
+                       (unsigned)t.width, (unsigned)t.height, (int)format);
         return true;
     }
 
-    bool C::CreateTrianglePipeline(Surface& s, const nri::Texture* image) {
+    // -----------------------------------------------------------------------
+    // Frees a target's resources. The order matters and is the reverse of
+    // creation: anything that POINTS AT a thing goes before the thing.
+    // -----------------------------------------------------------------------
+    void C::DestroyTargetResources(Target& t) {
+        // The set points at the sampling view, and the pool owns the set.
+        if (t.compositePool) core.DestroyDescriptorPool(t.compositePool);
+        if (t.compositeSampler) core.DestroyDescriptor(t.compositeSampler);
+        t.compositePool = nullptr;
+        t.compositeSampler = nullptr;
+        t.compositeSet = nullptr;
+
+        if (t.colourSampleView) core.DestroyDescriptor(t.colourSampleView);
+        if (t.colourView) core.DestroyDescriptor(t.colourView);
+        if (t.colourTexture) core.DestroyTexture(t.colourTexture);
+        t.colourSampleView = nullptr;
+        t.colourView = nullptr;
+        t.colourTexture = nullptr;
+
+        if (t.depthView) core.DestroyDescriptor(t.depthView);
+        if (t.depthTexture) core.DestroyTexture(t.depthTexture);
+        t.depthView = nullptr;
+        t.depthTexture = nullptr;
+
+        // A pipeline holds a reference to its layout, so the pipeline goes first.
+        if (t.compositePipeline) core.DestroyPipeline(t.compositePipeline);
+        if (t.compositeLayout) core.DestroyPipelineLayout(t.compositeLayout);
+        t.compositePipeline = nullptr;
+        t.compositeLayout = nullptr;
+
+        if (t.trianglePipeline) core.DestroyPipeline(t.trianglePipeline);
+        if (t.pipelineLayout) core.DestroyPipelineLayout(t.pipelineLayout);
+        t.trianglePipeline = nullptr;
+        t.pipelineLayout = nullptr;
+
+        t.pipelineTried = false;
+        t.compositeTried = false;
+        t.resourcesTried = false;
+    }
+
+    bool C::CreateTrianglePipeline(Target& t, const nri::Texture* image) {
         // The attachment format is the swapchain image's own format, read back
         // from the device rather than assumed: a pipeline whose colour
         // attachment format does not match is rejected outright.
@@ -412,7 +513,7 @@ namespace Prime::Atmosphere {
         // The shader only needs SV_VertexID, which needs nothing bound.
         nri::PipelineLayoutDesc layoutDesc = {};
         layoutDesc.shaderStages = nri::StageBits::VERTEX_SHADER | nri::StageBits::FRAGMENT_SHADER;
-        if (core.CreatePipelineLayout(*device, layoutDesc, s.pipelineLayout) != nri::Result::SUCCESS) {
+        if (core.CreatePipelineLayout(*device, layoutDesc, t.pipelineLayout) != nri::Result::SUCCESS) {
             OS::IO::O::log("Atmosphere", "CreateTrianglePipeline", "CreatePipelineLayout failed");
             return false;
         }
@@ -482,7 +583,7 @@ namespace Prime::Atmosphere {
         outputMerger.depthStencilFormat = nri::Format::D32_SFLOAT;
 
         nri::GraphicsPipelineDesc desc = {};
-        desc.pipelineLayout = s.pipelineLayout;
+        desc.pipelineLayout = t.pipelineLayout;
         desc.vertexInput = nullptr;
         desc.inputAssembly = inputAssembly;
         desc.rasterization = rasterization;
@@ -491,11 +592,11 @@ namespace Prime::Atmosphere {
         desc.shaders = shaders;
         desc.shaderNum = 2;
 
-        nri::Result result = core.CreateGraphicsPipeline(*device, desc, s.trianglePipeline);
+        nri::Result result = core.CreateGraphicsPipeline(*device, desc, t.trianglePipeline);
         if (result != nri::Result::SUCCESS) {
             OS::IO::O::log("Atmosphere", "CreateTrianglePipeline", "CreateGraphicsPipeline failed ('%d')", (int)result);
-            core.DestroyPipelineLayout(s.pipelineLayout);
-            s.pipelineLayout = nullptr;
+            core.DestroyPipelineLayout(t.pipelineLayout);
+            t.pipelineLayout = nullptr;
             return false;
         }
 
@@ -515,78 +616,11 @@ namespace Prime::Atmosphere {
     // colourSampleView, and that view is re-created whenever the target is - so
     // a set that outlived its view would point at freed memory.
     // -----------------------------------------------------------------------
-    bool C::CreateCompositeResources(Surface& s, const nri::Texture* image) {
+    bool C::CreateCompositeResources(Target& t, const nri::Texture* image) {
         // The output format is the swapchain image's, read back rather than
         // assumed: a pipeline whose colour attachment format differs is rejected.
         nri::Format format = core.GetTextureDesc(*image).format;
         nri::TextureDesc imageDesc = core.GetTextureDesc(*image);
-
-        // ---- COLOUR TARGET -------------------------------------------------
-        // The scene draws HERE, not into a swapchain image, and the composite pass
-        // below puts it on screen. That is the whole target abstraction: what a
-        // pass renders into is a texture this engine owns, so a later pass can
-        // read it. Post effects, camera stacking and UI are all passes in that gap.
-        //
-        // BUILT HERE, not in CreateSwapChain, because the FORMAT is only known
-        // once an image exists: the surface picked RGBA8_UNORM (format 11) on this
-        // driver, and a scene pipeline built against that format would be rejected
-        // attaching a BGRA8_SRGB target. Taking the image's own format and size
-        // makes the target match by construction.
-        //
-        // COLOR_ATTACHMENT | SHADER_RESOURCE: attachment for the scene pass,
-        // sampled by this pass. Both usages are declared up front - a Vulkan image
-        // cannot gain a usage later.
-        nri::TextureDesc colourDesc = {};
-        colourDesc.type = nri::TextureType::TEXTURE_2D;
-        colourDesc.usage = nri::TextureUsageBits::COLOR_ATTACHMENT
-                         | nri::TextureUsageBits::SHADER_RESOURCE;
-        colourDesc.format = format;
-        colourDesc.width = imageDesc.width;
-        colourDesc.height = imageDesc.height;
-        colourDesc.mipNum = 1;
-        colourDesc.layerNum = 1;
-        colourDesc.sampleNum = 1;
-
-        if (core.CreateCommittedTexture(*device, nri::MemoryLocation::DEVICE, 0.0f,
-                                        colourDesc, s.colourTexture) != nri::Result::SUCCESS) {
-            OS::IO::O::log("Atmosphere", "CreateCompositeResources", "colour target failed");
-            return false;
-        }
-
-        // The attachment view the scene pass renders into.
-        nri::TextureViewDesc colourViewDesc = {};
-        colourViewDesc.texture = s.colourTexture;
-        colourViewDesc.type = nri::TextureView::COLOR_ATTACHMENT;
-        colourViewDesc.format = format;
-        colourViewDesc.mipNum = 1;
-        colourViewDesc.layerNum = 1;
-        colourViewDesc.planes = nri::PlaneBits::COLOR;
-        if (core.CreateTextureView(colourViewDesc, s.colourView) != nri::Result::SUCCESS) {
-            OS::IO::O::log("Atmosphere", "CreateCompositeResources", "colour view failed");
-            core.DestroyTexture(s.colourTexture);
-            s.colourTexture = nullptr;
-            return false;
-        }
-
-        // The SAMPLING view this pass reads. A second view over the same texture,
-        // because one view cannot be both an attachment and a shader resource -
-        // the barrier between the passes moves the texture between the two, and
-        // each pass uses its own view.
-        nri::TextureViewDesc sampleViewDesc = {};
-        sampleViewDesc.texture = s.colourTexture;
-        sampleViewDesc.type = nri::TextureView::TEXTURE;
-        sampleViewDesc.format = format;
-        sampleViewDesc.mipNum = 1;
-        sampleViewDesc.layerNum = 1;
-        sampleViewDesc.planes = nri::PlaneBits::COLOR;
-        if (core.CreateTextureView(sampleViewDesc, s.colourSampleView) != nri::Result::SUCCESS) {
-            OS::IO::O::log("Atmosphere", "CreateCompositeResources", "colour sample view failed");
-            core.DestroyDescriptor(s.colourView);
-            core.DestroyTexture(s.colourTexture);
-            s.colourView = nullptr;
-            s.colourTexture = nullptr;
-            return false;
-        }
 
         // ---- SAMPLER --------------------------------------------------------
         // LINEAR and CLAMP_TO_EDGE. Nearest would be fine for a 1:1 copy, but
@@ -602,7 +636,7 @@ namespace Prime::Atmosphere {
         samplerDesc.addressModes.w = nri::AddressMode::CLAMP_TO_EDGE;
         samplerDesc.mipMin = 0.0f;
         samplerDesc.mipMax = 1.0f;
-        if (core.CreateSampler(*device, samplerDesc, s.compositeSampler) != nri::Result::SUCCESS) {
+        if (core.CreateSampler(*device, samplerDesc, t.compositeSampler) != nri::Result::SUCCESS) {
             OS::IO::O::log("Atmosphere", "CreateCompositeResources", "CreateSampler failed");
             return false;
         }
@@ -635,10 +669,10 @@ namespace Prime::Atmosphere {
         layoutDesc.descriptorSets = &setDesc;
         layoutDesc.descriptorSetNum = 1;
         layoutDesc.shaderStages = nri::StageBits::VERTEX_SHADER | nri::StageBits::FRAGMENT_SHADER;
-        if (core.CreatePipelineLayout(*device, layoutDesc, s.compositeLayout) != nri::Result::SUCCESS) {
+        if (core.CreatePipelineLayout(*device, layoutDesc, t.compositeLayout) != nri::Result::SUCCESS) {
             OS::IO::O::log("Atmosphere", "CreateCompositeResources", "CreatePipelineLayout failed");
-            core.DestroyDescriptor(s.compositeSampler);
-            s.compositeSampler = nullptr;
+            core.DestroyDescriptor(t.compositeSampler);
+            t.compositeSampler = nullptr;
             return false;
         }
 
@@ -649,39 +683,39 @@ namespace Prime::Atmosphere {
         poolDesc.descriptorSetMaxNum = 1;
         poolDesc.samplerMaxNum = 1;
         poolDesc.textureMaxNum = 1;
-        if (core.CreateDescriptorPool(*device, poolDesc, s.compositePool) != nri::Result::SUCCESS) {
+        if (core.CreateDescriptorPool(*device, poolDesc, t.compositePool) != nri::Result::SUCCESS) {
             OS::IO::O::log("Atmosphere", "CreateCompositeResources", "CreateDescriptorPool failed");
-            core.DestroyPipelineLayout(s.compositeLayout);
-            core.DestroyDescriptor(s.compositeSampler);
-            s.compositeLayout = nullptr;
-            s.compositeSampler = nullptr;
+            core.DestroyPipelineLayout(t.compositeLayout);
+            core.DestroyDescriptor(t.compositeSampler);
+            t.compositeLayout = nullptr;
+            t.compositeSampler = nullptr;
             return false;
         }
 
-        if (core.AllocateDescriptorSets(*s.compositePool, *s.compositeLayout, 0,
-                                        &s.compositeSet, 1, 0) != nri::Result::SUCCESS) {
+        if (core.AllocateDescriptorSets(*t.compositePool, *t.compositeLayout, 0,
+                                        &t.compositeSet, 1, 0) != nri::Result::SUCCESS) {
             OS::IO::O::log("Atmosphere", "CreateCompositeResources", "AllocateDescriptorSets failed");
-            core.DestroyDescriptorPool(s.compositePool);
-            core.DestroyPipelineLayout(s.compositeLayout);
-            core.DestroyDescriptor(s.compositeSampler);
-            s.compositePool = nullptr;
-            s.compositeLayout = nullptr;
-            s.compositeSampler = nullptr;
-            s.compositeSet = nullptr;
+            core.DestroyDescriptorPool(t.compositePool);
+            core.DestroyPipelineLayout(t.compositeLayout);
+            core.DestroyDescriptor(t.compositeSampler);
+            t.compositePool = nullptr;
+            t.compositeLayout = nullptr;
+            t.compositeSampler = nullptr;
+            t.compositeSet = nullptr;
             return false;
         }
 
         // Point the set's two descriptors at the sampler and the sampling view.
-        const nri::Descriptor* samplerPtr = s.compositeSampler;
+        const nri::Descriptor* samplerPtr = t.compositeSampler;
         nri::UpdateDescriptorRangeDesc update[2] = {};
-        update[0].descriptorSet = s.compositeSet;
+        update[0].descriptorSet = t.compositeSet;
         update[0].rangeIndex = 0;
         update[0].baseDescriptor = 0;
         update[0].descriptors = &samplerPtr;
         update[0].descriptorNum = 1;
 
-        const nri::Descriptor* viewPtr = s.colourSampleView;
-        update[1].descriptorSet = s.compositeSet;
+        const nri::Descriptor* viewPtr = t.colourSampleView;
+        update[1].descriptorSet = t.compositeSet;
         update[1].rangeIndex = 1;
         update[1].baseDescriptor = 0;
         update[1].descriptors = &viewPtr;
@@ -742,7 +776,7 @@ namespace Prime::Atmosphere {
         outputMerger.depthStencilFormat = nri::Format::UNKNOWN;
 
         nri::GraphicsPipelineDesc desc = {};
-        desc.pipelineLayout = s.compositeLayout;
+        desc.pipelineLayout = t.compositeLayout;
         desc.vertexInput = nullptr;
         desc.inputAssembly = inputAssembly;
         desc.rasterization = rasterization;
@@ -751,7 +785,7 @@ namespace Prime::Atmosphere {
         desc.shaders = shaders;
         desc.shaderNum = 2;
 
-        if (core.CreateGraphicsPipeline(*device, desc, s.compositePipeline) != nri::Result::SUCCESS) {
+        if (core.CreateGraphicsPipeline(*device, desc, t.compositePipeline) != nri::Result::SUCCESS) {
             OS::IO::O::log("Atmosphere", "CreateCompositeResources", "CreateGraphicsPipeline failed");
             return false;
         }
@@ -767,8 +801,8 @@ namespace Prime::Atmosphere {
     // is here rather than in PresentWindow because it belongs to this transition
     // and nowhere else: attachment -> shader resource, once, per frame.
     // -----------------------------------------------------------------------
-    void C::RecordComposite(Surface& s, uint32_t textureIndex, const nri::Texture* image) {
-        if (!s.compositePipeline || !s.compositeSet) return;
+    void C::RecordComposite(Surface& s, Target& t, uint32_t textureIndex, const nri::Texture* image) {
+        if (!t.compositePipeline || !t.compositeSet) return;
 
         // ---- BARRIER --------------------------------------------------------
         // The scene wrote this texture as a COLOUR ATTACHMENT; the composite
@@ -778,7 +812,7 @@ namespace Prime::Atmosphere {
         // planes = COLOR because only the colour plane is being moved - the
         // depth plane stays an attachment and is not read here.
         nri::TextureBarrierDesc barrier = {};
-        barrier.texture = s.colourTexture;
+        barrier.texture = t.colourTexture;
         barrier.before.access = nri::AccessBits::COLOR_ATTACHMENT_WRITE;
         barrier.before.layout = nri::Layout::COLOR_ATTACHMENT;
         barrier.before.stages = nri::StageBits::COLOR_ATTACHMENT;
@@ -802,25 +836,25 @@ namespace Prime::Atmosphere {
         colour.descriptor = s.imageViews[textureIndex];
         colour.loadOp = nri::LoadOp::CLEAR;
         colour.storeOp = nri::StoreOp::STORE;
-        colour.clearValue.color.f = { s.r, s.g, s.b, 1.0f };
+        colour.clearValue.color.f = { t.r, t.g, t.b, 1.0f };
 
         nri::RenderingDesc rendering = {};
         rendering.colors = &colour;
         rendering.colorNum = 1;
         core.CmdBeginRendering(*s.commandBuffer, rendering);
 
-        core.CmdSetPipeline(*s.commandBuffer, *s.compositePipeline);
+        core.CmdSetPipeline(*s.commandBuffer, *t.compositePipeline);
 
         // NRI requires the layout to be set before any set is bound - without it
         // validation rejects the bind outright ("'SetPipelineLayout' has not been
         // called"), and the set has no register space to land in.
-        core.CmdSetPipelineLayout(*s.commandBuffer, nri::BindPoint::GRAPHICS, *s.compositeLayout);
+        core.CmdSetPipelineLayout(*s.commandBuffer, nri::BindPoint::GRAPHICS, *t.compositeLayout);
 
         // The set goes on the pipeline's ONE set index, at the graphics bind
         // point. The set's own layout says which range is which.
         nri::SetDescriptorSetDesc setBind = {};
         setBind.setIndex = 0;
-        setBind.descriptorSet = s.compositeSet;
+        setBind.descriptorSet = t.compositeSet;
         setBind.bindPoint = nri::BindPoint::GRAPHICS;
         core.CmdSetDescriptorSet(*s.commandBuffer, setBind);
 
@@ -863,10 +897,10 @@ namespace Prime::Atmosphere {
         }
 
         Surface& s = surfaces[window];
-        // Record the clear colour and the native handle BEFORE CreateSwapChain
-        // so a failed create leaves nothing half-set, and so a later rebuild has
-        // what it needs.
-        s.r = r; s.g = g; s.b = b;
+        // Record the clear colour on the window's OWN target and the native
+        // handle BEFORE CreateSwapChain, so a failed create leaves nothing
+        // half-set and a later rebuild has what it needs.
+        s.own.r = r; s.own.g = g; s.own.b = b;
         s.nativeDisplay = display;
         s.nativeSurface = surface;
         s.nativeWindow = x11Window;
@@ -895,44 +929,17 @@ namespace Prime::Atmosphere {
             view = nullptr;
         }
 
-        // The depth plane: view before texture, for the same reason as above -
-        // a view points at a texture and must not outlive it.
-        if (s.depthView) core.DestroyDescriptor(s.depthView);
-        if (s.depthTexture) core.DestroyTexture(s.depthTexture);
-        s.depthView = nullptr;
-        s.depthTexture = nullptr;
-
-        // The colour target and its two views. Both views go before the texture
-        // they point at.
-        if (s.colourSampleView) core.DestroyDescriptor(s.colourSampleView);
-        if (s.colourView) core.DestroyDescriptor(s.colourView);
-        if (s.colourTexture) core.DestroyTexture(s.colourTexture);
-        s.colourSampleView = nullptr;
-        s.colourView = nullptr;
-        s.colourTexture = nullptr;
-
-        // The composite's sampler, pool and set, then its pipeline before the
-        // layout that pipeline holds a reference to.
-        if (s.compositeSampler) core.DestroyDescriptor(s.compositeSampler);
-        if (s.compositePool) core.DestroyDescriptorPool(s.compositePool);
-        s.compositeSampler = nullptr;
-        s.compositePool = nullptr;
-        s.compositeSet = nullptr;
-        if (s.compositePipeline) core.DestroyPipeline(s.compositePipeline);
-        if (s.compositeLayout) core.DestroyPipelineLayout(s.compositeLayout);
-        s.compositePipeline = nullptr;
-        s.compositeLayout = nullptr;
+        // The window's own target, then every named target. DestroyTargetResources
+        // owns the whole ordering (views before textures, pipeline before layout).
+        DestroyTargetResources(s.own);
+        for (auto& pair : targets) DestroyTargetResources(pair.second);
+        targets.clear();
 
         // Recording objects next, in reverse of how they were made: the buffer
         // was made from the allocator, so it is destroyed first.
         if (s.commandBuffer) core.DestroyCommandBuffer(s.commandBuffer);
         if (s.commandAllocator) core.DestroyCommandAllocator(s.commandAllocator);
         if (s.frameFence) core.DestroyFence(s.frameFence);
-
-        // The pipeline, and the layout it was made from: a pipeline holds a
-        // reference to its layout, so the pipeline goes first.
-        if (s.trianglePipeline) core.DestroyPipeline(s.trianglePipeline);
-        if (s.pipelineLayout) core.DestroyPipelineLayout(s.pipelineLayout);
 
         // Swapchain before its semaphores: the semaphores are what it signals.
         if (s.swapChain) swapChainApi.DestroySwapChain(s.swapChain);
@@ -965,29 +972,11 @@ namespace Prime::Atmosphere {
             view = nullptr;
         }
 
-        // The depth plane is size-bound too, so it goes with the swapchain. It
-        // MUST be freed before CreateSwapChain below, which overwrites
-        // s.depthTexture with a new one - otherwise the old texture is lost and
-        // leaks on every single resize.
-        if (s.depthView) core.DestroyDescriptor(s.depthView);
-        if (s.depthTexture) core.DestroyTexture(s.depthTexture);
-        s.depthView = nullptr;
-        s.depthTexture = nullptr;
-
-        // The colour target and everything that points at it, same rule: freed
-        // BEFORE CreateSwapChain overwrites the pointers. The descriptor set
-        // points at colourSampleView, so it goes before the view.
-        if (s.compositeSet) s.compositeSet = nullptr;
-        if (s.compositePool) core.DestroyDescriptorPool(s.compositePool);
-        if (s.compositeSampler) core.DestroyDescriptor(s.compositeSampler);
-        s.compositePool = nullptr;
-        s.compositeSampler = nullptr;
-        if (s.colourSampleView) core.DestroyDescriptor(s.colourSampleView);
-        if (s.colourView) core.DestroyDescriptor(s.colourView);
-        if (s.colourTexture) core.DestroyTexture(s.colourTexture);
-        s.colourSampleView = nullptr;
-        s.colourView = nullptr;
-        s.colourTexture = nullptr;
+        // Every target's resources are size-bound (the own target follows the
+        // window, a named target is re-made at its own size on first use), so all
+        // of them go with the swapchain. DestroyTargetResources owns the order.
+        DestroyTargetResources(s.own);
+        for (auto& pair : targets) DestroyTargetResources(pair.second);
 
         if (s.swapChain) swapChainApi.DestroySwapChain(s.swapChain);
         if (s.acquireSemaphore) core.DestroyFence(s.acquireSemaphore);
@@ -1010,24 +999,6 @@ namespace Prime::Atmosphere {
             return false;
         }
 
-        // The pipeline was built against the OLD format. The format does not
-        // change with size, but it is cheap to be certain rather than assume.
-        // PIPELINE FIRST, then the layout it holds a reference to - the same
-        // order DetachWindow uses. Reversed, the layout is freed while still
-        // referenced.
-        if (s.trianglePipeline) core.DestroyPipeline(s.trianglePipeline);
-        if (s.pipelineLayout) core.DestroyPipelineLayout(s.pipelineLayout);
-        s.trianglePipeline = nullptr;
-        s.pipelineLayout = nullptr;
-        s.pipelineTried = false;
-
-        // compositeTried resets too, and this one MATTERS: the rebuild freed the
-        // descriptor set, pool and views, so without the reset CreateCompositeResources
-        // is never called again and the composite has nothing to bind - a black
-        // window after every resize. The composite pipeline and its layout survive
-        // (the format does not change with size), so they are not destroyed here.
-        s.compositeTried = false;
-
         OS::IO::O::log("Atmosphere", "RebuildSwapChain", "Rebuilt at %dx%d", width, height);
         return true;
     }
@@ -1043,10 +1014,23 @@ namespace Prime::Atmosphere {
     // presenting cannot start before the clear finishes, and the clear cannot
     // start before the image is free.
     // -----------------------------------------------------------------------
-    bool C::PresentWindow(void* window) {
+    bool C::PresentWindow(void* window, uint64_t targetId) {
         auto it = surfaces.find(window);
         if (it == surfaces.end()) return false;
         Surface& s = it->second;
+
+        // ---- which target ------------------------------------------------
+        // Id 0 is the window's own target. Any other id names a RenderTexture.
+        // An unknown id falls back to the window's own rather than failing the
+        // frame: a target destroyed mid-frame should not black the window.
+        Target* t = nullptr;
+        if (targetId == 0) {
+            t = &s.own;
+        } else {
+            auto found = targets.find(targetId);
+            t = (found == targets.end()) ? &s.own : &found->second;
+        }
+        Target& target = *t;
 
         // PRIME_TRACE: per-frame marker, flushed. Gated separately from
         // PRIME_PIXELS so a pixel proof stays quiet. A stall is silent (no
@@ -1154,21 +1138,30 @@ namespace Prime::Atmosphere {
             }
         }
 
+        // The target's colour and depth planes, once per target lifetime. This
+        // must come BEFORE the pipelines below: they are built against the
+        // colour plane's format, and it is the image's format that the plane
+        // takes, so both agree by construction.
+        if (!target.resourcesTried) {
+            target.resourcesTried = true;
+            CreateTargetResources(target, textures[textureIndex]);
+        }
+
         // The pipeline is built once, on the first frame that got this far -
         // by now an image exists, so its format is known. pipelineTried makes
         // it one attempt: a failure is not retried every frame, and the clear
         // still presents without a triangle.
-        if (!s.pipelineTried) {
-            s.pipelineTried = true;
-            CreateTrianglePipeline(s, textures[textureIndex]);
+        if (!target.pipelineTried) {
+            target.pipelineTried = true;
+            CreateTrianglePipeline(target, textures[textureIndex]);
         }
 
         // The composite's resources, same one-attempt rule and its own flag. The
         // set points at the target's sampling view, so it lives and dies with the
         // target - a rebuild resets compositeTried along with the rest.
-        if (!s.compositeTried) {
-            s.compositeTried = true;
-            CreateCompositeResources(s, textures[textureIndex]);
+        if (!target.compositeTried) {
+            target.compositeTried = true;
+            CreateCompositeResources(target, textures[textureIndex]);
         }
 
         // ---- record the scene pass -----------------------------------------
@@ -1187,7 +1180,7 @@ namespace Prime::Atmosphere {
         // the only value that is also correct on the very first frame, when the
         // texture really has no layout yet.
         nri::TextureBarrierDesc toAttachment = {};
-        toAttachment.texture = s.colourTexture;
+        toAttachment.texture = target.colourTexture;
         toAttachment.before.access = nri::AccessBits::NONE;
         toAttachment.before.layout = nri::Layout::UNDEFINED;
         toAttachment.before.stages = nri::StageBits::NONE;
@@ -1204,16 +1197,16 @@ namespace Prime::Atmosphere {
         core.CmdBarrier(*s.commandBuffer, toAttachmentBarrier);
 
         nri::AttachmentDesc colour = {};
-        // THE TARGET IS OURS NOW. The scene draws into s.colourView, not into the
+        // THE TARGET IS OURS NOW. The scene draws into target.colourView, not into the
         // acquired swapchain image - the composite pass puts it on screen. That
         // one line is the whole decoupling: what a pass renders into is a texture
         // this engine owns, so a later pass can read it.
-        colour.descriptor = s.colourView;
+        colour.descriptor = target.colourView;
         // CLEAR wipes whatever the target last held; STORE keeps the result for
         // the composite pass to read.
         colour.loadOp = nri::LoadOp::CLEAR;
         colour.storeOp = nri::StoreOp::STORE;
-        colour.clearValue.color.f = { s.r, s.g, s.b, 1.0f };
+        colour.clearValue.color.f = { target.r, target.g, target.b, 1.0f };
 
         // ---- DEPTH ATTACHMENT ----------------------------------------------
         // CLEARED TO 1.0, which is the FAR plane in this engine's depth range
@@ -1221,7 +1214,7 @@ namespace Prime::Atmosphere {
         // passes the LESS test - with the buffer cleared to 0 instead, nothing
         // would ever draw. STORE keeps it, so a later pass can read it.
         nri::AttachmentDesc depth = {};
-        depth.descriptor = s.depthView;
+        depth.descriptor = target.depthView;
         depth.loadOp = nri::LoadOp::CLEAR;
         depth.storeOp = nri::StoreOp::STORE;
         depth.clearValue.depthStencil.depth = 1.0f;
@@ -1236,8 +1229,8 @@ namespace Prime::Atmosphere {
         // The draw itself, inside the rendering scope so it lands in this
         // attachment. Three vertices, no buffer, no index - the vertex shader
         // makes the triangle from SV_VertexID alone.
-        if (s.trianglePipeline) {
-            core.CmdSetPipeline(*s.commandBuffer, *s.trianglePipeline);
+        if (target.trianglePipeline) {
+            core.CmdSetPipeline(*s.commandBuffer, *target.trianglePipeline);
 
             // ---- viewport and scissor -------------------------------------
             // A pipeline carries NO viewport: both are dynamic state, and with
@@ -1294,7 +1287,7 @@ namespace Prime::Atmosphere {
         // The scene is finished in the colour target; put it on screen. Same
         // command buffer, so the barrier and the draw land in submission order
         // with everything above and there is no second submit to wire.
-        RecordComposite(s, textureIndex, textures[textureIndex]);
+        RecordComposite(s, target, textureIndex, textures[textureIndex]);
 
         if (core.EndCommandBuffer(*s.commandBuffer) != nri::Result::SUCCESS) {
             OS::IO::O::log("Atmosphere", "PresentWindow", "EndCommandBuffer failed");
