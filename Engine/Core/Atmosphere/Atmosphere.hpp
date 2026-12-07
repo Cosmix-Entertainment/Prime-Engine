@@ -71,6 +71,21 @@ namespace Prime::Atmosphere {
     uint64_t CreateTarget(uint32_t width, uint32_t height, float r, float g, float b);
     void DestroyTarget(uint64_t targetId);
 
+    // Push a target's size and clear colour in from outside, once a frame.
+    //
+    // WHY EVERY FRAME and not only in CreateTarget: a node sets its fields BY
+    // NAME through reflection, which writes the member directly and never calls
+    // a setter. CreateTarget runs in OnReady - before the owner has had a chance
+    // to write the fields - so a target made only there would keep the default
+    // size and colour forever while GetProperty read the new values back. That is
+    // the exact bug Transform3D and Viewpoint hit; the fix is the same shape.
+    //
+    // A changed SIZE frees the planes so the next frame re-makes them at the new
+    // extent; a changed COLOUR is just a field, since the clear reads it every
+    // frame. Unknown id is a no-op.
+    void ConfigureTarget(uint64_t targetId, uint32_t width, uint32_t height,
+                         float r, float g, float b);
+
     private:
         static const uint32_t aDescriptionCount = 8;
         nri::AdapterDesc aDesc[aDescriptionCount] = {};

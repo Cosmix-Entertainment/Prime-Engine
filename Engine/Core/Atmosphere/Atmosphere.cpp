@@ -338,6 +338,14 @@ namespace Prime::Atmosphere {
         nri::TextureDesc imageDesc = core.GetTextureDesc(*image);
         nri::Format format = imageDesc.format;
 
+        // SIZE: a window's own target follows the image (the swapchain is what
+        // it must match, and the image is authoritative about that). A NAMED
+        // target keeps the size it was created with, because a RenderTexture is
+        // not tied to a window - a reflection probe or a post chain wants its own
+        // resolution. The FORMAT always comes from the image either way.
+        uint32_t width = t.followWindow ? imageDesc.width : t.width;
+        uint32_t height = t.followWindow ? imageDesc.height : t.height;
+
         // ---- DEPTH ---------------------------------------------------------
         // D32_SFLOAT is depth-only (no stencil), which is all this needs -
         // stencil would cost a whole plane for nothing.
@@ -345,8 +353,8 @@ namespace Prime::Atmosphere {
         depthDesc.type = nri::TextureType::TEXTURE_2D;
         depthDesc.usage = nri::TextureUsageBits::DEPTH_STENCIL_ATTACHMENT;
         depthDesc.format = nri::Format::D32_SFLOAT;
-        depthDesc.width = imageDesc.width;
-        depthDesc.height = imageDesc.height;
+        depthDesc.width = width;
+        depthDesc.height = height;
         depthDesc.mipNum = 1;
         depthDesc.layerNum = 1;
         depthDesc.sampleNum = 1;
@@ -381,8 +389,8 @@ namespace Prime::Atmosphere {
         colourDesc.usage = nri::TextureUsageBits::COLOR_ATTACHMENT
                          | nri::TextureUsageBits::SHADER_RESOURCE;
         colourDesc.format = format;
-        colourDesc.width = imageDesc.width;
-        colourDesc.height = imageDesc.height;
+        colourDesc.width = width;
+        colourDesc.height = height;
         colourDesc.mipNum = 1;
         colourDesc.layerNum = 1;
         colourDesc.sampleNum = 1;
@@ -440,8 +448,8 @@ namespace Prime::Atmosphere {
             return false;
         }
 
-        t.width = imageDesc.width;
-        t.height = imageDesc.height;
+        t.width = width;
+        t.height = height;
         OS::IO::O::log("Atmosphere", "CreateTargetResources", "Target %ux%u (format %d)",
                        (unsigned)t.width, (unsigned)t.height, (int)format);
         return true;
@@ -485,6 +493,81 @@ namespace Prime::Atmosphere {
         t.pipelineTried = false;
         t.compositeTried = false;
         t.resourcesTried = false;
+    }
+
+    // -----------------------------------------------------------------------
+    // A named target: somewhere to render that is NOT the window.
+    //
+    // This is the whole point of the target abstraction. A window's own target
+    // (id 0) exists so the frame is decoupled from the swapchain; a NAMED target
+    // goes further and lets a pass render into a texture no window owns, which a
+    // camera stack, a reflection probe or a post-FX chain needs.
+    //
+    // The resources are NOT made here. CreateTarget only records the size and
+    // clear colour; the colour plane's FORMAT must come from a real swapchain
+    // image, so the first frame that actually renders into this target makes
+    // them (see the resourcesTried call in PresentWindow).
+    // -----------------------------------------------------------------------
+    uint64_t C::CreateTarget(uint32_t width, uint32_t height, float r, float g, float b) {
+        if (!device) {
+            OS::IO::O::log("Atmosphere", "CreateTarget", "no device");
+            return 0;
+        }
+        if (width == 0 || height == 0) {
+            OS::IO::O::log("Atmosphere", "CreateTarget", "zero extent %ux%u", width, height);
+            return 0;
+        }
+
+        // Id 0 is reserved for the window's own target, so ids start at 1.
+        uint64_t id = nextTargetId++;
+        Target& t = targets[id];
+        t.width = width;
+        t.height = height;
+        t.r = r; t.g = g; t.b = b;
+        // followWindow stays false: a named target keeps the size it was given
+        // and does not chase the window.
+        OS::IO::O::log("Atmosphere", "CreateTarget", "Target %llu %ux%u",
+                       (unsigned long long)id, width, height);
+        return id;
+    }
+
+    // Frees a named target. QueueWaitIdle first: a frame may still be reading
+    // its planes. An unknown id is a no-op, so a double destroy is harmless.
+    void C::DestroyTarget(uint64_t targetId) {
+        if (targetId == 0) return;      // id 0 is the window's own target
+        auto it = targets.find(targetId);
+        if (it == targets.end()) return;
+
+        core.QueueWaitIdle(queue);
+        DestroyTargetResources(it->second);
+        targets.erase(it);
+        OS::IO::O::log("Atmosphere", "DestroyTarget", "Target %llu destroyed",
+                       (unsigned long long)targetId);
+    }
+
+    // Push a target's size and clear colour in from outside. Called once a frame
+    // by whoever owns the target, because reflection writes fields directly and
+    // never calls a setter - see the header comment.
+    void C::ConfigureTarget(uint64_t targetId, uint32_t width, uint32_t height,
+                            float r, float g, float b) {
+        if (targetId == 0) return;
+        auto it = targets.find(targetId);
+        if (it == targets.end()) return;
+        Target& t = it->second;
+
+        // The colour is read by the clear every frame, so assigning it is enough.
+        t.r = r; t.g = g; t.b = b;
+
+        if (width == 0 || height == 0) return;      // keep what we have
+        if (width == t.width && height == t.height) return;
+
+        // A size change means the planes are the wrong extent. Free them and
+        // clear resourcesTried so the next frame re-makes them at the new size.
+        // QueueWaitIdle first: a frame may still be reading them.
+        core.QueueWaitIdle(queue);
+        DestroyTargetResources(t);
+        t.width = width;
+        t.height = height;
     }
 
     bool C::CreateTrianglePipeline(Target& t, const nri::Texture* image) {
@@ -1257,19 +1340,28 @@ namespace Prime::Atmosphere {
             // MEASURED with `true`: the red apex (clip y = -0.7, commented
             // "bottom") appeared at the TOP of the image - the picture was
             // upside down. The flip is what makes the comments true.
-            nri::TextureDesc imageDesc = core.GetTextureDesc(*textures[textureIndex]);
-
+            //
+            // SIZE COMES FROM THE TARGET NOW, not the image. The scene draws
+            // into the target's colour plane, so the viewport is the target's
+            // size - a RenderTexture can be 512x512 while the window is
+            // 2560x1440, and a viewport of the image size would scale the scene
+            // to the wrong extent inside the target. (The COMPOSITE pass still
+            // sizes from the image, because that pass draws onto the swapchain.)
+            //
+            // The two are the same for the window's own target by construction:
+            // CreateTargetResources copies the image's size onto it when
+            // followWindow is set, so the plain-window frame is unchanged.
             nri::Viewport viewport = {};
-            viewport.width = (float)imageDesc.width;
-            viewport.height = (float)imageDesc.height;
+            viewport.width = (float)target.width;
+            viewport.height = (float)target.height;
             viewport.depthMin = 0.0f;
             viewport.depthMax = 1.0f;
             viewport.originBottomLeft = false;
             core.CmdSetViewports(*s.commandBuffer, &viewport, 1);
 
             nri::Rect scissor = {};
-            scissor.width = imageDesc.width;
-            scissor.height = imageDesc.height;
+            scissor.width = target.width;
+            scissor.height = target.height;
             core.CmdSetScissors(*s.commandBuffer, &scissor, 1);
 
             nri::DrawDesc draw = {};

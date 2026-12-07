@@ -99,6 +99,13 @@ void Window::Process() {
     // drew, and presenting too would be two clients on one window; the flag
     // keeps them apart.
     if (attached && !newWin->gl) {
-        Prime::Atmosphere::C::gI().PresentWindow(newWin->window);
+        Prime::Atmosphere::C::gI().PresentWindow(newWin->window, targetId);
     }
+}
+
+// Where this window renders. 0 puts it back on the window's own target. An id
+// for a target that has since been destroyed is safe: PresentWindow falls back
+// to the own target rather than blacking the window.
+void Window::SetTarget(uint64_t id) {
+    targetId = id;
 }

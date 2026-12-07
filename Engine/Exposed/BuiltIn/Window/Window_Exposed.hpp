@@ -34,6 +34,19 @@ PrimeExposed(Window, Prime::Kinetic::Exposed) {
         void SetFullScreen(bool val);
         bool GetFullSceen();
         void SetSize(int width, int height);
+
+        // ---- WHERE THIS WINDOW RENDERS -------------------------------------
+        // 0 (the default) is the window's OWN target. Any other id is a
+        // RenderTexture: the frame renders into that texture instead and the
+        // composite still puts it on screen, so a RenderTexture is a drop-in
+        // replacement for "render to the window" without touching a shader.
+        //
+        // Kept as a field and a setter rather than a pointer to the node: an id
+        // survives the node being destroyed (PresentWindow falls back to the
+        // window's own target on an unknown id), where a pointer would dangle.
+        uint64_t targetId = 0;
+        void SetTarget(uint64_t id);
+
         // Process(), not update(): Exposed declares virtual Process() and
         // Update() calls it. A subclass defining update() is a DIFFERENT
         // function and simply never gets called - which is why the window

@@ -17,7 +17,20 @@ int main() {
         win->SetProperty("Title", std::string("Viewport"));
         win->Call("SetSize", 2560, 1440);
         win->Call("SetFullScreen", false);
-        
+
+        // PROBE: a RenderTexture at its OWN size and a colour nothing else uses.
+        // If the window shows magenta with the triangle scaled from 512x384,
+        // the target is what the frame rendered into and the composite sampled.
+        auto rt = Prime::Kinetic::C::gI().Create("RenderTexture");
+        if (Prime::Kinetic::Exposed* node = Prime::Kinetic::C::gI().GetHandles().resolve(rt)) {
+            node->SetProperty("width", 512);
+            node->SetProperty("height", 384);
+            node->SetProperty("r", 0.5f);
+            node->SetProperty("g", 0.0f);
+            node->SetProperty("b", 0.5f);
+            // OnReady already ran at Create, so the target exists now.
+            win->Call("SetTarget", std::any_cast<uint64_t>(node->Call("GetTarget")));
+        }
     }
 
 
