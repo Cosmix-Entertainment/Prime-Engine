@@ -64,6 +64,11 @@ namespace Prime::Panes {
         // the poll it happens; cleared every Poll.
         bool doubleClick = false;
         float doubleClickX = 0.0f, doubleClickY = 0.0f;
+
+        // Relative mouse motion accumulated since the previous Poll (SDL
+        // resets its accumulator when read). Used while panning: relative mouse
+        // mode locks the cursor in place and reports motion as deltas.
+        float relativeX = 0.0f, relativeY = 0.0f;
     };
 
     struct C {

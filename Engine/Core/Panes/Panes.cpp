@@ -352,6 +352,14 @@ namespace Prime::Panes {
         input.middle = (buttons & SDL_BUTTON_MMASK) != 0;
         input.right = (buttons & SDL_BUTTON_RMASK) != 0;
 
+        // Relative motion since the last Poll (SDL resets the accumulator when
+        // read, so exactly one reader per frame). In relative mouse mode this
+        // is the only motion there is: the cursor stays locked in place.
+        float rx = 0.0f, ry = 0.0f;
+        SDL_GetRelativeMouseState(&rx, &ry);
+        input.relativeX = rx;
+        input.relativeY = ry;
+
         const bool* keys = SDL_GetKeyboardState(nullptr);
         input.space = keys && keys[SDL_SCANCODE_SPACE];
         input.shift = keys && (keys[SDL_SCANCODE_LSHIFT] || keys[SDL_SCANCODE_RSHIFT]);
