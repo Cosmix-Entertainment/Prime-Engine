@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cinttypes>
 #include <cstdlib>
+#include <cstring>
 // For reading the compiled SPIR-V into memory.
 #include <fstream>
 #include <vector>
@@ -23,6 +24,10 @@ namespace Prime::Atmosphere {
         // Destroy the device before the singleton dies. Guarded: Deinitialize
         // also runs on a failed init, when there is nothing to destroy.
         if (device) {
+            // The dynamic vector vertex buffer is owned here, not by a target.
+            if (vectorBuffer) core.DestroyBuffer(vectorBuffer);
+            vectorBuffer = nullptr;
+            vectorBufferCapacity = 0;
             nri::nriDestroyDevice(device);
             device = nullptr;
             Prime::OS::IO::O::log("Atmosphere", "Deinitialize", "Device destroyed");
@@ -384,10 +389,13 @@ namespace Prime::Atmosphere {
         // ---- COLOUR --------------------------------------------------------
         // COLOR_ATTACHMENT for the scene pass, SHADER_RESOURCE for the composite.
         // Both usages are declared up front - a Vulkan image cannot gain one later.
+        // HOST_TRANSFER is for the debug pixel readback (ANIMATE_PIXELS) and
+        // for reading a finished frame back to export it later.
         nri::TextureDesc colourDesc = {};
         colourDesc.type = nri::TextureType::TEXTURE_2D;
         colourDesc.usage = nri::TextureUsageBits::COLOR_ATTACHMENT
-                         | nri::TextureUsageBits::SHADER_RESOURCE;
+                         | nri::TextureUsageBits::SHADER_RESOURCE
+                         | nri::TextureUsageBits::HOST_TRANSFER;
         colourDesc.format = format;
         colourDesc.width = width;
         colourDesc.height = height;
@@ -490,7 +498,13 @@ namespace Prime::Atmosphere {
         t.trianglePipeline = nullptr;
         t.pipelineLayout = nullptr;
 
+        if (t.vectorPipeline) core.DestroyPipeline(t.vectorPipeline);
+        if (t.vectorLayout) core.DestroyPipelineLayout(t.vectorLayout);
+        t.vectorPipeline = nullptr;
+        t.vectorLayout = nullptr;
+
         t.pipelineTried = false;
+        t.vectorTried = false;
         t.compositeTried = false;
         t.resourcesTried = false;
     }
@@ -684,6 +698,176 @@ namespace Prime::Atmosphere {
         }
 
         OS::IO::O::log("Atmosphere", "CreateTrianglePipeline", "Triangle pipeline ready (format %d)", (int)format);
+        return true;
+    }
+
+    // -----------------------------------------------------------------------
+    // The vector pipeline: solid-colour 2D triangles with a vertex buffer.
+    //
+    // First pipeline in Atmosphere with a vertex input layout and root
+    // constants. Built once per target lifetime because the colour format is
+    // target-bound, same one-attempt rule as the triangle.
+    // -----------------------------------------------------------------------
+    bool C::CreateVectorPipeline(Target& t, const nri::Texture* image) {
+        nri::Format format = core.GetTextureDesc(*image).format;
+
+        std::ifstream file(ShaderRoot() + "vector.spv",
+                           std::ios::binary | std::ios::ate);
+        if (!file) {
+            OS::IO::O::log("Atmosphere", "CreateVectorPipeline", "cannot open vector.spv");
+            return false;
+        }
+        std::streamsize size = file.tellg();
+        file.seekg(0, std::ios::beg);
+        std::vector<char> code((size_t)size);
+        if (!file.read(code.data(), size)) {
+            OS::IO::O::log("Atmosphere", "CreateVectorPipeline", "cannot read vector.spv");
+            return false;
+        }
+
+        // One root constant block: the target size, two floats. The shader's
+        // [[vk::push_constant]] block is 8 bytes at offset 0, which is what the
+        // Vulkan backend maps rootConstant #0 to.
+        nri::RootConstantDesc rootConstant = {};
+        rootConstant.registerIndex = 0;
+        rootConstant.size = sizeof(float) * 2;
+        rootConstant.shaderStages = nri::StageBits::VERTEX_SHADER;
+
+        nri::PipelineLayoutDesc layoutDesc = {};
+        layoutDesc.shaderStages = nri::StageBits::VERTEX_SHADER | nri::StageBits::FRAGMENT_SHADER;
+        layoutDesc.rootConstants = &rootConstant;
+        layoutDesc.rootConstantNum = 1;
+        if (core.CreatePipelineLayout(*device, layoutDesc, t.vectorLayout) != nri::Result::SUCCESS) {
+            OS::IO::O::log("Atmosphere", "CreateVectorPipeline", "CreatePipelineLayout failed");
+            return false;
+        }
+
+        nri::ShaderDesc shaders[2] = {};
+        shaders[0].stage = nri::StageBits::VERTEX_SHADER;
+        shaders[0].bytecode = code.data();
+        shaders[0].size = (uint64_t)code.size();
+        shaders[0].entryPointName = "vsMain";
+        shaders[1].stage = nri::StageBits::FRAGMENT_SHADER;
+        shaders[1].bytecode = code.data();
+        shaders[1].size = (uint64_t)code.size();
+        shaders[1].entryPointName = "fsMain";
+
+        // Vertex layout: pos float2 at offset 0, colour float4 at offset 8.
+        // Location numbers match [[vk::location(n)]] in vector.slang.
+        nri::VertexAttributeDesc attributes[2] = {};
+        attributes[0].d3d.semanticName = "POSITION";
+        attributes[0].d3d.semanticIndex = 0;
+        attributes[0].vk.location = 0;
+        attributes[0].offset = 0;
+        attributes[0].format = nri::Format::RG32_SFLOAT;
+        attributes[0].streamIndex = 0;
+        attributes[1].d3d.semanticName = "COLOR";
+        attributes[1].d3d.semanticIndex = 0;
+        attributes[1].vk.location = 1;
+        attributes[1].offset = 8;
+        attributes[1].format = nri::Format::RGBA32_SFLOAT;
+        attributes[1].streamIndex = 0;
+
+        nri::VertexStreamDesc stream = {};
+        stream.bindingSlot = 0;
+        stream.stepRate = nri::VertexStreamStepRate::PER_VERTEX;
+        stream.stride = sizeof(VectorVertex);
+
+        nri::VertexInputDesc vertexInput = {};
+        vertexInput.attributes = attributes;
+        vertexInput.attributeNum = 2;
+        vertexInput.streams = &stream;
+        vertexInput.streamNum = 1;
+
+        nri::InputAssemblyDesc inputAssembly = {};
+        inputAssembly.topology = nri::Topology::TRIANGLE_LIST;
+        inputAssembly.primitiveRestart = nri::PrimitiveRestart::DISABLED;
+
+        nri::RasterizationDesc rasterization = {};
+        rasterization.fillMode = nri::FillMode::SOLID;
+        rasterization.cullMode = nri::CullMode::NONE;
+
+        nri::MultisampleDesc multisample = {};
+        multisample.sampleNum = 1;
+        multisample.sampleMask = nri::ALL;
+
+        // Alpha blending: SRC_ALPHA / ONE_MINUS_SRC_ALPHA for colour, ONE /
+        // ONE_MINUS_SRC_ALPHA for alpha. Onion skin and UI opacity need it.
+        nri::ColorAttachmentDesc colour = {};
+        colour.format = format;
+        colour.colorWriteMask = nri::ColorWriteBits::RGBA;
+        colour.blendEnabled = true;
+        colour.colorBlend.srcFactor = nri::BlendFactor::SRC_ALPHA;
+        colour.colorBlend.dstFactor = nri::BlendFactor::ONE_MINUS_SRC_ALPHA;
+        colour.colorBlend.op = nri::BlendOp::ADD;
+        colour.alphaBlend.srcFactor = nri::BlendFactor::ONE;
+        colour.alphaBlend.dstFactor = nri::BlendFactor::ONE_MINUS_SRC_ALPHA;
+        colour.alphaBlend.op = nri::BlendOp::ADD;
+
+        nri::OutputMergerDesc outputMerger = {};
+        outputMerger.colors = &colour;
+        outputMerger.colorNum = 1;
+        // No depth test: painter's order. The pass still attaches a depth
+        // plane, so the format has to match it even though it is unused here.
+        outputMerger.depth = {};
+        outputMerger.depth.compareOp = nri::CompareOp::NONE;
+        outputMerger.depth.write = false;
+        outputMerger.depth.boundsTest = false;
+        outputMerger.depthStencilFormat = nri::Format::D32_SFLOAT;
+
+        nri::GraphicsPipelineDesc desc = {};
+        desc.pipelineLayout = t.vectorLayout;
+        desc.vertexInput = &vertexInput;
+        desc.inputAssembly = inputAssembly;
+        desc.rasterization = rasterization;
+        desc.multisample = &multisample;
+        desc.outputMerger = outputMerger;
+        desc.shaders = shaders;
+        desc.shaderNum = 2;
+
+        nri::Result result = core.CreateGraphicsPipeline(*device, desc, t.vectorPipeline);
+        if (result != nri::Result::SUCCESS) {
+            OS::IO::O::log("Atmosphere", "CreateVectorPipeline", "CreateGraphicsPipeline failed ('%d')", (int)result);
+            core.DestroyPipelineLayout(t.vectorLayout);
+            t.vectorLayout = nullptr;
+            return false;
+        }
+
+        OS::IO::O::log("Atmosphere", "CreateVectorPipeline", "Vector pipeline ready (format %d)", (int)format);
+        return true;
+    }
+
+    // -----------------------------------------------------------------------
+    // The dynamic vertex buffer the vector batch is uploaded into. HOST_UPLOAD
+    // memory, mapped only for the copy - PresentWindow has already waited on
+    // the frame fence, so the previous frame is done reading it.
+    // -----------------------------------------------------------------------
+    bool C::EnsureVectorBuffer(uint32_t vertexCount) {
+        uint64_t needed = (uint64_t)vertexCount * sizeof(VectorVertex);
+        if (vectorBuffer && vectorBufferCapacity >= needed) return true;
+
+        if (vectorBuffer) {
+            core.DestroyBuffer(vectorBuffer);
+            vectorBuffer = nullptr;
+            vectorBufferCapacity = 0;
+        }
+
+        // Start at 64 KB so a small batch does not re-make the buffer each frame.
+        uint64_t capacity = needed < 65536 ? 65536 : needed * 2;
+        nri::BufferDesc desc = {};
+        desc.size = capacity;
+        desc.structureStride = 0;
+        desc.usage = nri::BufferUsageBits::VERTEX;
+        desc.byteAddress = false;
+
+        if (core.CreateCommittedBuffer(*device, nri::MemoryLocation::HOST_UPLOAD,
+                                       1.0f, desc, vectorBuffer) != nri::Result::SUCCESS) {
+            OS::IO::O::log("Atmosphere", "EnsureVectorBuffer", "CreateCommittedBuffer failed");
+            vectorBuffer = nullptr;
+            vectorBufferCapacity = 0;
+            return false;
+        }
+        vectorBufferCapacity = capacity;
         return true;
     }
 
@@ -1161,6 +1345,28 @@ namespace Prime::Atmosphere {
         // Safe to reset now: nothing in flight is reading this memory.
         core.ResetCommandAllocator(*s.commandAllocator);
 
+        // ---- vector batch upload ------------------------------------------
+        // Safe here: the fence wait above means the previous frame is done
+        // reading the dynamic vertex buffer, and this frame's recording has
+        // not started. Map -> copy -> unmap, then the draw below uses it.
+        uint32_t vectorVertexCount = 0;
+        if (!vectorBatch.empty()) {
+            vectorVertexCount = (uint32_t)vectorBatch.size();
+            if (EnsureVectorBuffer(vectorVertexCount)) {
+                uint64_t bytes = (uint64_t)vectorVertexCount * sizeof(VectorVertex);
+                void* mapped = core.MapBuffer(*vectorBuffer, 0, bytes);
+                if (mapped) {
+                    memcpy(mapped, vectorBatch.data(), (size_t)bytes);
+                    core.UnmapBuffer(*vectorBuffer);
+                } else {
+                    OS::IO::O::log("Atmosphere", "PresentWindow", "MapBuffer failed");
+                    vectorVertexCount = 0;
+                }
+            } else {
+                vectorVertexCount = 0;
+            }
+        }
+
         // Acquire the next image. OUT_OF_DATE means the window changed size and
         // the swapchain has to be rebuilt; NOT_READY means try again next frame.
         // Neither is fatal, which is why this returns false instead of throwing.
@@ -1237,6 +1443,12 @@ namespace Prime::Atmosphere {
         if (!target.pipelineTried) {
             target.pipelineTried = true;
             CreateTrianglePipeline(target, textures[textureIndex]);
+        }
+
+        // The vector pipeline, same one-attempt rule and its own flag.
+        if (!target.vectorTried) {
+            target.vectorTried = true;
+            CreateVectorPipeline(target, textures[textureIndex]);
         }
 
         // The composite's resources, same one-attempt rule and its own flag. The
@@ -1373,6 +1585,50 @@ namespace Prime::Atmosphere {
             core.CmdDraw(*s.commandBuffer, draw);
         }
 
+        // ---- vector batch --------------------------------------------------
+        // After the triangle, in painter's order. Viewport and scissor are set
+        // again because the triangle block above only sets them when the
+        // triangle pipeline exists.
+        if (target.vectorPipeline && vectorVertexCount > 0 && vectorBuffer) {
+            core.CmdSetPipeline(*s.commandBuffer, *target.vectorPipeline);
+            // Root constants need the layout bound explicitly - CmdSetPipeline
+            // alone does not tell the validator which layout is current.
+            core.CmdSetPipelineLayout(*s.commandBuffer, nri::BindPoint::GRAPHICS,
+                                      *target.vectorLayout);
+
+            nri::Viewport viewport = {};
+            viewport.width = (float)target.width;
+            viewport.height = (float)target.height;
+            viewport.depthMin = 0.0f;
+            viewport.depthMax = 1.0f;
+            viewport.originBottomLeft = false;
+            core.CmdSetViewports(*s.commandBuffer, &viewport, 1);
+
+            nri::Rect scissor = {};
+            scissor.width = target.width;
+            scissor.height = target.height;
+            core.CmdSetScissors(*s.commandBuffer, &scissor, 1);
+
+            nri::VertexBufferDesc vertexBuffer = {};
+            vertexBuffer.buffer = vectorBuffer;
+            vertexBuffer.offset = 0;
+            vertexBuffer.stride = sizeof(VectorVertex);
+            core.CmdSetVertexBuffers(*s.commandBuffer, 0, &vertexBuffer, 1);
+
+            // Root constant #0: target size in pixels, for pixel -> clip.
+            float viewportSize[2] = { (float)target.width, (float)target.height };
+            nri::SetRootConstantsDesc constants = {};
+            constants.rootConstantIndex = 0;
+            constants.data = viewportSize;
+            constants.size = sizeof(viewportSize);
+            core.CmdSetRootConstants(*s.commandBuffer, constants);
+
+            nri::DrawDesc vectorDraw = {};
+            vectorDraw.vertexNum = vectorVertexCount;
+            vectorDraw.instanceNum = 1;
+            core.CmdDraw(*s.commandBuffer, vectorDraw);
+        }
+
         core.CmdEndRendering(*s.commandBuffer);
 
         // ---- COMPOSITE -----------------------------------------------------
@@ -1380,6 +1636,33 @@ namespace Prime::Atmosphere {
         // command buffer, so the barrier and the draw land in submission order
         // with everything above and there is no second submit to wire.
         RecordComposite(s, target, textureIndex, textures[textureIndex]);
+
+        // ---- ANIMATE_PIXELS: readback proof --------------------------------
+        // Env-gated, one frame (the 20th). The colour texture is moved to
+        // GENERAL here so the host can read it after present; the pixels are
+        // printed below. This is how a headless/blocked-screenshot session
+        // proves the draw actually reached the target.
+        static unsigned long long animateReadbackFrame = 0;
+        bool pixelReadback = false;
+        if (getenv("ANIMATE_PIXELS") && ++animateReadbackFrame == 20) {
+            pixelReadback = true;
+            nri::TextureBarrierDesc toHost = {};
+            toHost.texture = target.colourTexture;
+            toHost.before.access = nri::AccessBits::SHADER_RESOURCE;
+            toHost.before.layout = nri::Layout::SHADER_RESOURCE;
+            toHost.before.stages = nri::StageBits::FRAGMENT_SHADER;
+            toHost.after.access = nri::AccessBits::HOST_READ;
+            toHost.after.layout = nri::Layout::GENERAL;
+            toHost.after.stages = nri::StageBits::HOST;
+            toHost.mipNum = 1;
+            toHost.layerNum = 1;
+            toHost.planes = nri::PlaneBits::COLOR;
+
+            nri::BarrierDesc readbackBarrier = {};
+            readbackBarrier.textures = &toHost;
+            readbackBarrier.textureNum = 1;
+            core.CmdBarrier(*s.commandBuffer, readbackBarrier);
+        }
 
         if (core.EndCommandBuffer(*s.commandBuffer) != nri::Result::SUCCESS) {
             OS::IO::O::log("Atmosphere", "PresentWindow", "EndCommandBuffer failed");
@@ -1444,6 +1727,44 @@ namespace Prime::Atmosphere {
         if (getenv("PRIME_PIXELS") && ++s.presented && (s.presented == 20 || s.presented == 40)) {
             printf("[Atmosphere] [present %llu] image %u %ux%u (expected 0 76 102)\n",
                    (unsigned long long)s.presented, textureIndex, s.width, s.height);
+        }
+
+        // ---- ANIMATE_PIXELS: read the frame back ---------------------------
+        if (pixelReadback) {
+            core.QueueWaitIdle(queue);
+            uint32_t w = target.width, h = target.height;
+            std::vector<uint8_t> pixels((size_t)w * h * 4);
+            nri::ReadbackTextureToHostMemoryDesc copy = {};
+            copy.srcTexture = target.colourTexture;
+            copy.dstData = pixels.data();
+            copy.srcRegion.x = 0;
+            copy.srcRegion.y = 0;
+            copy.srcRegion.z = 0;
+            copy.srcRegion.width = w;
+            copy.srcRegion.height = h;
+            copy.srcRegion.depth = 1;
+            copy.srcRegion.mipOffset = 0;
+            copy.srcRegion.layerOffset = 0;
+            copy.srcRegion.planes = nri::PlaneBits::COLOR;
+            copy.dstRowPitch = w * 4;
+
+            nri::Result rb = core.ReadbackTextureToHostMemory(*queue, &copy, 1);
+            if (rb == nri::Result::SUCCESS) {
+                auto px = [&](uint32_t x, uint32_t y, const char* label) {
+                    const uint8_t* p = &pixels[((size_t)y * w + x) * 4];
+                    printf("[Animate] [pixel] %s (%u,%u) = %u,%u,%u,%u\n",
+                           label, x, y, p[0], p[1], p[2], p[3]);
+                };
+                px(5, 5, "surround");
+                px(210, 70, "artboard");
+                px(490, 350, "blob");
+                px(670, 410, "triangle");
+                px(760, 360, "circle-over-triangle");
+                fflush(stdout);
+            } else {
+                printf("[Atmosphere] [readback] ReadbackTextureToHostMemory failed (%d)\n", (int)rb);
+                fflush(stdout);
+            }
         }
         return true;
     }

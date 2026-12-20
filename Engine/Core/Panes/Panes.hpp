@@ -44,6 +44,16 @@ namespace Prime::Panes {
         uint64_t nativeWindow = 0;       // Window XID    (xlib only)
     };
 
+    // Latest input state, refreshed by every Poll(). Mouse position is in
+    // window pixels (top-left origin); wheel is accumulated over the poll's
+    // events and reset each poll.
+    struct InputState {
+        float mouseX = 0.0f, mouseY = 0.0f;
+        bool left = false, middle = false, right = false;
+        float wheelX = 0.0f, wheelY = 0.0f;
+        bool space = false, shift = false, ctrl = false;
+    };
+
     struct C {
         static C& gI() {
             static C instance;
@@ -62,6 +72,8 @@ namespace Prime::Panes {
 
         bool Poll();
 
+        const InputState& GetInput() const { return input; }
+
         void RenderWindow(NWindow *window);
 
         NWindow* CreateWindow(int width, int height, float r, float g, float b, const char *title = "Default");
@@ -70,6 +82,8 @@ namespace Prime::Panes {
         private:
             C() = default;
             ~C() = default;
+
+            InputState input;
     };
 
 }

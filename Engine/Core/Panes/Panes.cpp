@@ -212,6 +212,10 @@ namespace Prime::Panes {
         bool quitRequested = false;
         SDL_Event event;
 
+        // Wheel deltas accumulate over this poll's events and reset each frame.
+        input.wheelX = 0.0f;
+        input.wheelY = 0.0f;
+
         while (SDL_PollEvent(&event)) {
             if (event.type == SDL_EVENT_QUIT) {
                 // SDL turns SIGTERM/SIGINT into this event. Without reading it
@@ -225,8 +229,26 @@ namespace Prime::Panes {
                         break;
                     }
                 }
+            } else if (event.type == SDL_EVENT_MOUSE_WHEEL) {
+                input.wheelX += event.wheel.x;
+                input.wheelY += event.wheel.y;
             }
         }
+
+        // Mouse position and buttons come from the live state rather than
+        // events: an app only needs "where is it and what is held now".
+        float mx = 0.0f, my = 0.0f;
+        Uint32 buttons = SDL_GetMouseState(&mx, &my);
+        input.mouseX = mx;
+        input.mouseY = my;
+        input.left = (buttons & SDL_BUTTON_LMASK) != 0;
+        input.middle = (buttons & SDL_BUTTON_MMASK) != 0;
+        input.right = (buttons & SDL_BUTTON_RMASK) != 0;
+
+        const bool* keys = SDL_GetKeyboardState(nullptr);
+        input.space = keys && keys[SDL_SCANCODE_SPACE];
+        input.shift = keys && (keys[SDL_SCANCODE_LSHIFT] || keys[SDL_SCANCODE_RSHIFT]);
+        input.ctrl = keys && (keys[SDL_SCANCODE_LCTRL] || keys[SDL_SCANCODE_RCTRL]);
 
         return quitRequested;
     }

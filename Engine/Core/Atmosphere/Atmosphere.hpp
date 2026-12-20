@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <string>
 #include <unordered_map>
+#include <vector>
 #include "../OS/IO/O/log/log.hpp"
 
 namespace Prime::Atmosphere {
@@ -97,6 +98,25 @@ namespace Prime::Atmosphere {
     void ConfigureTarget(uint64_t targetId, uint32_t width, uint32_t height,
                          float r, float g, float b);
 
+    // ---- vector batch ---------------------------------------------------
+    // Solid-colour 2D triangles for the vector renderer. The app fills this
+    // CPU batch before PresentWindow; the frame uploads it once and draws it
+    // in the scene pass after the triangle, in submission order (painter's
+    // algorithm: depth test off, alpha blending on).
+    //
+    // Vertices are in TARGET PIXELS, top-left origin, y down - the space the
+    // editor's canvas and UI already work in. The shader converts to clip
+    // space with the target size, passed as root constant #0.
+    struct VectorVertex {
+        float x, y;          // target pixels
+        float r, g, b, a;    // straight (non-premultiplied) colour
+    };
+    void ClearVectorBatch() { vectorBatch.clear(); }
+    void AddVectorVertices(const VectorVertex* verts, uint32_t count) {
+        vectorBatch.insert(vectorBatch.end(), verts, verts + count);
+    }
+    size_t VectorBatchSize() const { return vectorBatch.size(); }
+
     private:
         static const uint32_t aDescriptionCount = 8;
         nri::AdapterDesc aDesc[aDescriptionCount] = {};
@@ -170,6 +190,12 @@ namespace Prime::Atmosphere {
             nri::Pipeline* trianglePipeline = nullptr;
             bool pipelineTried = false;   // one attempt, success or not
 
+            // The vector pipeline (solid-colour 2D triangles), built once
+            // against THIS target's colour format, same one-attempt rule.
+            nri::PipelineLayout* vectorLayout = nullptr;
+            nri::Pipeline* vectorPipeline = nullptr;
+            bool vectorTried = false;
+
             // The sampler and descriptor set the composite pass binds. The set
             // points at colourSampleView, so it is re-made whenever the target is.
             nri::Descriptor* compositeSampler = nullptr;
@@ -230,8 +256,25 @@ namespace Prime::Atmosphere {
         };
         std::unordered_map<void*, Surface> surfaces;
 
+        // ---- VECTOR BATCH ---------------------------------------------------
+        // The CPU batch the app fills each frame, and the dynamic vertex
+        // buffer it is uploaded into. One buffer shared by every target: the
+        // vertex format is the same, and only the pipeline is target-bound.
+        std::vector<VectorVertex> vectorBatch;
+        nri::Buffer* vectorBuffer = nullptr;
+        uint64_t vectorBufferCapacity = 0;
+
         bool Enumerate();
         bool CreateDevice();
+
+        // Builds the vector pipeline (vertex input + root constants + alpha
+        // blend) against one target's colour format. One attempt, like the
+        // triangle pipeline.
+        bool CreateVectorPipeline(Target& t, const nri::Texture* image);
+
+        // Makes sure the dynamic vertex buffer can hold vertexCount vertices,
+        // growing it if needed.
+        bool EnsureVectorBuffer(uint32_t vertexCount);
 
         bool CreateSwapChain(Surface& s, void* display, void* surface,
                              uint64_t x11Window, int kind, uint32_t width, uint32_t height);
