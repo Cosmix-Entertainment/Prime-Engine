@@ -289,25 +289,30 @@ namespace Prime::Atmosphere {
         // ---- per-window recording objects ---------------------------------
         // A command allocator owns the memory a command buffer records into.
         // Allocated once per window and reset every frame, not re-created.
-        if (core.CreateCommandAllocator(*queue, s.commandAllocator) != nri::Result::SUCCESS) {
-            OS::IO::O::log("Atmosphere", "CreateSwapChain", "command allocator failed");
-            swapChainApi.DestroySwapChain(s.swapChain);
-            core.DestroyFence(s.acquireSemaphore);
-            core.DestroyFence(s.releaseSemaphore);
-            s.acquireSemaphore = s.releaseSemaphore = nullptr;
-            s.swapChain = nullptr;
-            return false;
-        }
-        if (core.CreateCommandBuffer(*s.commandAllocator, s.commandBuffer) != nri::Result::SUCCESS) {
-            OS::IO::O::log("Atmosphere", "CreateSwapChain", "command buffer failed");
-            core.DestroyCommandAllocator(s.commandAllocator);
-            swapChainApi.DestroySwapChain(s.swapChain);
-            core.DestroyFence(s.acquireSemaphore);
-            core.DestroyFence(s.releaseSemaphore);
-            s.commandAllocator = nullptr;
-            s.acquireSemaphore = s.releaseSemaphore = nullptr;
-            s.swapChain = nullptr;
-            return false;
+        // ONLY IF ABSENT: a rebuild calls this again, and re-creating them
+        // would leak the old ones and pay an allocation per resize step.
+        // Neither is size-bound, so both survive a rebuild.
+        if (!s.commandBuffer) {
+            if (core.CreateCommandAllocator(*queue, s.commandAllocator) != nri::Result::SUCCESS) {
+                OS::IO::O::log("Atmosphere", "CreateSwapChain", "command allocator failed");
+                swapChainApi.DestroySwapChain(s.swapChain);
+                core.DestroyFence(s.acquireSemaphore);
+                core.DestroyFence(s.releaseSemaphore);
+                s.acquireSemaphore = s.releaseSemaphore = nullptr;
+                s.swapChain = nullptr;
+                return false;
+            }
+            if (core.CreateCommandBuffer(*s.commandAllocator, s.commandBuffer) != nri::Result::SUCCESS) {
+                OS::IO::O::log("Atmosphere", "CreateSwapChain", "command buffer failed");
+                core.DestroyCommandAllocator(s.commandAllocator);
+                swapChainApi.DestroySwapChain(s.swapChain);
+                core.DestroyFence(s.acquireSemaphore);
+                core.DestroyFence(s.releaseSemaphore);
+                s.commandAllocator = nullptr;
+                s.acquireSemaphore = s.releaseSemaphore = nullptr;
+                s.swapChain = nullptr;
+                return false;
+            }
         }
 
         // The host fence that tells us when the GPU has finished a frame.
@@ -478,6 +483,21 @@ namespace Prime::Atmosphere {
 
         t.width = width;
         t.height = height;
+
+        // The composite set outlives a resize (its pool and sampler are
+        // format-bound), but its texture binding still points at the OLD
+        // sampling view. Re-point it at the new one now that it exists.
+        if (t.compositeSet) {
+            const nri::Descriptor* viewPtr = t.colourSampleView;
+            nri::UpdateDescriptorRangeDesc update = {};
+            update.descriptorSet = t.compositeSet;
+            update.rangeIndex = 1;
+            update.baseDescriptor = 0;
+            update.descriptors = &viewPtr;
+            update.descriptorNum = 1;
+            core.UpdateDescriptorRanges(&update, 1);
+        }
+
         OS::IO::O::log("Atmosphere", "CreateTargetResources", "Target %ux%u (format %d)",
                        (unsigned)t.width, (unsigned)t.height, (int)format);
         return true;
@@ -530,6 +550,33 @@ namespace Prime::Atmosphere {
         t.vectorTried = false;
         t.textTried = false;
         t.compositeTried = false;
+        t.resourcesTried = false;
+    }
+
+    // -----------------------------------------------------------------------
+    // Frees ONLY the size-bound resources of a target: its colour and depth
+    // planes and their views. Pipelines, layouts, the composite sampler, pool
+    // and set, and the flags that track them are all FORMAT-bound and stay -
+    // they are valid for any extent of the same format. This is what makes a
+    // resize cheap: without it every resize step re-read the shaders from disk
+    // and recompiled all four pipelines.
+    //
+    // The composite set's texture binding still points at the old sampling
+    // view; CreateTargetResources re-points it when the new view exists.
+    // -----------------------------------------------------------------------
+    void C::ReleaseTargetSizeResources(Target& t) {
+        if (t.colourSampleView) core.DestroyDescriptor(t.colourSampleView);
+        if (t.colourView) core.DestroyDescriptor(t.colourView);
+        if (t.colourTexture) core.DestroyTexture(t.colourTexture);
+        t.colourSampleView = nullptr;
+        t.colourView = nullptr;
+        t.colourTexture = nullptr;
+
+        if (t.depthView) core.DestroyDescriptor(t.depthView);
+        if (t.depthTexture) core.DestroyTexture(t.depthTexture);
+        t.depthView = nullptr;
+        t.depthTexture = nullptr;
+
         t.resourcesTried = false;
     }
 
@@ -599,11 +646,12 @@ namespace Prime::Atmosphere {
         if (width == 0 || height == 0) return;      // keep what we have
         if (width == t.width && height == t.height) return;
 
-        // A size change means the planes are the wrong extent. Free them and
-        // clear resourcesTried so the next frame re-makes them at the new size.
+        // A size change means the planes are the wrong extent. Free ONLY the
+        // size-bound planes and clear resourcesTried so the next frame re-makes
+        // them at the new size; the format-bound pipelines survive.
         // QueueWaitIdle first: a frame may still be reading them.
         core.QueueWaitIdle(queue);
-        DestroyTargetResources(t);
+        ReleaseTargetSizeResources(t);
         t.width = width;
         t.height = height;
     }
@@ -1644,6 +1692,7 @@ namespace Prime::Atmosphere {
     // because s.width is what we ASKED for and the surface is what we got.
     // -----------------------------------------------------------------------
     bool C::RebuildSwapChain(Surface& s, void* window) {
+        auto rebuildStart = std::chrono::steady_clock::now();
         // Nothing may be in flight while the images are freed.
         core.QueueWaitIdle(queue);
 
@@ -1652,11 +1701,13 @@ namespace Prime::Atmosphere {
             view = nullptr;
         }
 
-        // Every target's resources are size-bound (the own target follows the
-        // window, a named target is re-made at its own size on first use), so all
-        // of them go with the swapchain. DestroyTargetResources owns the order.
-        DestroyTargetResources(s.own);
-        for (auto& pair : targets) DestroyTargetResources(pair.second);
+        // Every target's planes are size-bound (the own target follows the
+        // window, a named target is re-made at its own size on first use), so
+        // their planes go with the swapchain. Only the SIZE-bound resources are
+        // released: pipelines, layouts, sampler, pool and set are format-bound
+        // and survive, so a resize does not recompile every pipeline.
+        ReleaseTargetSizeResources(s.own);
+        for (auto& pair : targets) ReleaseTargetSizeResources(pair.second);
 
         if (s.swapChain) swapChainApi.DestroySwapChain(s.swapChain);
         if (s.acquireSemaphore) core.DestroyFence(s.acquireSemaphore);
@@ -1679,7 +1730,10 @@ namespace Prime::Atmosphere {
             return false;
         }
 
-        OS::IO::O::log("Atmosphere", "RebuildSwapChain", "Rebuilt at %dx%d", width, height);
+        long long rebuildMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - rebuildStart).count();
+        OS::IO::O::log("Atmosphere", "RebuildSwapChain", "Rebuilt at %dx%d in %lld ms",
+                       width, height, rebuildMs);
         return true;
     }
 
@@ -1744,9 +1798,28 @@ namespace Prime::Atmosphere {
         int winW = 0, winH = 0;
         SDL_GetWindowSizeInPixels((SDL_Window*)window, &winW, &winH);
         if (winW > 0 && winH > 0 && ((uint32_t)winW != s.width || (uint32_t)winH != s.height)) {
+            // COALESCE: an interactive resize (or the compositor's animation of
+            // one) changes the size every frame. Rebuilding for every step is
+            // what makes resizing feel slow; instead remember the size and wait
+            // until it holds still for two frames, then rebuild ONCE. Frames
+            // skipped here present nothing, and the compositor shows the last
+            // frame scaled - cheap and smooth compared with dozens of rebuilds.
+            if (winW != s.pendingWidth || winH != s.pendingHeight) {
+                s.pendingWidth = winW;
+                s.pendingHeight = winH;
+                s.pendingStableFrames = 0;
+                return false;
+            }
+            if (++s.pendingStableFrames < 2) return false;
+            s.pendingWidth = 0;
+            s.pendingHeight = 0;
+            s.pendingStableFrames = 0;
             RebuildSwapChain(s, window);
             return false;               // fresh size, draw it next frame
         }
+        s.pendingWidth = 0;
+        s.pendingHeight = 0;
+        s.pendingStableFrames = 0;
 
         // Wait for the PREVIOUS frame before touching the command buffer: the
         // GPU may still be reading it. The fence starts at 0, so the first frame

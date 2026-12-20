@@ -243,6 +243,13 @@ namespace Prime::Atmosphere {
             nri::Fence* releaseSemaphore = nullptr;
             uint32_t width = 0, height = 0;
 
+            // Resize coalescing: the compositor animates an interactive resize
+            // through many intermediate sizes, one per frame. Rebuilding the
+            // swapchain for each is wasted work, so a changed size is recorded
+            // here and only rebuilt once it holds still for two frames.
+            int pendingWidth = 0, pendingHeight = 0;
+            int pendingStableFrames = 0;
+
             // The native handle, kept so a stale swapchain can be REBUILT.
             // OUT_OF_DATE is not a one-off: once the window manager applies the
             // size SDL asked for, the swapchain is out of date on EVERY frame
@@ -351,6 +358,12 @@ namespace Prime::Atmosphere {
         // Frees a target's resources. Order matters throughout: views before
         // textures, pipeline before layout, set before pool.
         void DestroyTargetResources(Target& t);
+
+        // Frees only the SIZE-bound resources (colour/depth planes and views).
+        // Pipelines, layouts, sampler, pool and set are format-bound and stay
+        // alive across a resize; CreateTargetResources re-points the composite
+        // set at the new sampling view.
+        void ReleaseTargetSizeResources(Target& t);
 
         // Builds the triangle pipeline against the format of one target's colour
         // plane. Called once, lazily - a pipeline needs the format.
