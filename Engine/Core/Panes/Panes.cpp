@@ -282,6 +282,7 @@ namespace Prime::Panes {
 
         // Key edges last only this poll; clear before collecting events.
         for (int i = 0; i < SDL_SCANCODE_COUNT; ++i) input.keyPressed[i] = false;
+        input.doubleClick = false;
 
         while (SDL_PollEvent(&event)) {
             if (event.type == SDL_EVENT_QUIT) {
@@ -305,6 +306,39 @@ namespace Prime::Panes {
             } else if (event.type == SDL_EVENT_MOUSE_WHEEL) {
                 input.wheelX += event.wheel.x;
                 input.wheelY += event.wheel.y;
+            } else if (event.type == SDL_EVENT_MOUSE_BUTTON_UP) {
+                // Borderless top strip: SDL's hit-test consumed the button-down
+                // (it started a native move), so this is the only event we get
+                // for a click there. Pair two quick left-button ups near the
+                // same spot into a double-click. The right inset (app-drawn
+                // window buttons) and the resize edges are excluded.
+                if (borderless && event.button.button == SDL_BUTTON_LEFT) {
+                    float x = event.button.x, y = event.button.y;
+                    int w = 0, h = 0;
+                    if (SDL_Window *win = SDL_GetWindowFromID(event.button.windowID)) {
+                        SDL_GetWindowSize(win, &w, &h);
+                    }
+                    bool inStrip = y >= 0.0f && y < (float)kBorderlessDragStrip &&
+                                   x >= 0.0f && x < (float)(w - dragStripRightInset);
+                    if (inStrip) {
+                        Uint64 now = SDL_GetTicks();
+                        auto near = [](float a, float b) {
+                            return (a > b ? a - b : b - a) <= 8.0f;
+                        };
+                        if (hasLastTopUp && now - lastTopUpTicks <= 500 &&
+                            near(x, lastTopUpX) && near(y, lastTopUpY)) {
+                            input.doubleClick = true;
+                            input.doubleClickX = x;
+                            input.doubleClickY = y;
+                            hasLastTopUp = false;
+                        } else {
+                            hasLastTopUp = true;
+                            lastTopUpTicks = now;
+                            lastTopUpX = x;
+                            lastTopUpY = y;
+                        }
+                    }
+                }
             }
         }
 

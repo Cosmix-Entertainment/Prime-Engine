@@ -56,6 +56,14 @@ namespace Prime::Panes {
         // Key edges: true only on the poll where the key went down (auto-repeat
         // ignored), cleared at the start of every Poll. Indexed by SDL scancode.
         bool keyPressed[SDL_SCANCODE_COUNT] = {};
+
+        // Double-click on the top drag strip of a borderless window. SDL's
+        // Wayland/X11 hit-test consumes the button-DOWN there (it starts a
+        // native move), so the app only sees button-up events; Panes pairs two
+        // quick left-button ups near the same spot into this flag. True only on
+        // the poll it happens; cleared every Poll.
+        bool doubleClick = false;
+        float doubleClickX = 0.0f, doubleClickY = 0.0f;
     };
 
     struct C {
@@ -106,6 +114,12 @@ namespace Prime::Panes {
             InputState input;
             bool borderless = false;
             int dragStripRightInset = 0;
+
+            // Last left-button-up seen on the top drag strip, for double-click
+            // pairing (see InputState::doubleClick).
+            bool hasLastTopUp = false;
+            Uint64 lastTopUpTicks = 0;
+            float lastTopUpX = 0.0f, lastTopUpY = 0.0f;
     };
 
 }
