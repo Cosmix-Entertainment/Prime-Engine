@@ -24,10 +24,30 @@ namespace Prime::Atmosphere {
         // Destroy the device before the singleton dies. Guarded: Deinitialize
         // also runs on a failed init, when there is nothing to destroy.
         if (device) {
-            // The dynamic vector vertex buffer is owned here, not by a target.
+            // The dynamic vector/text vertex buffers are owned here, not by a target.
             if (vectorBuffer) core.DestroyBuffer(vectorBuffer);
             vectorBuffer = nullptr;
             vectorBufferCapacity = 0;
+            if (textVertexBuffer) core.DestroyBuffer(textVertexBuffer);
+            textVertexBuffer = nullptr;
+            textVertexBufferCapacity = 0;
+
+            // Textures: the pool owns the descriptor sets, so it goes first;
+            // then the views and textures; the sampler and layout last.
+            if (texturePool) core.DestroyDescriptorPool(texturePool);
+            texturePool = nullptr;
+            for (auto& pair : textureResources) {
+                TextureResource& r = pair.second;
+                if (r.view) core.DestroyDescriptor(r.view);
+                if (r.texture) core.DestroyTexture(r.texture);
+            }
+            textureResources.clear();
+            textTextureId = 0;
+            if (textSampler) core.DestroyDescriptor(textSampler);
+            textSampler = nullptr;
+            if (textLayout) core.DestroyPipelineLayout(textLayout);
+            textLayout = nullptr;
+
             nri::nriDestroyDevice(device);
             device = nullptr;
             Prime::OS::IO::O::log("Atmosphere", "Deinitialize", "Device destroyed");
@@ -503,8 +523,12 @@ namespace Prime::Atmosphere {
         t.vectorPipeline = nullptr;
         t.vectorLayout = nullptr;
 
+        if (t.textPipeline) core.DestroyPipeline(t.textPipeline);
+        t.textPipeline = nullptr;
+
         t.pipelineTried = false;
         t.vectorTried = false;
+        t.textTried = false;
         t.compositeTried = false;
         t.resourcesTried = false;
     }
@@ -868,6 +892,395 @@ namespace Prime::Atmosphere {
             return false;
         }
         vectorBufferCapacity = capacity;
+        return true;
+    }
+
+    // -----------------------------------------------------------------------
+    // Global text resources: sampler, pipeline layout (descriptor set 0 =
+    // sampler + texture, root constant 0 = target size) and the descriptor
+    // pool that per-texture sets come from. Not target-bound, so built once.
+    // -----------------------------------------------------------------------
+    bool C::CreateTextResources() {
+        if (textLayout) return true;
+
+        nri::SamplerDesc samplerDesc = {};
+        samplerDesc.filters.min = nri::Filter::LINEAR;
+        samplerDesc.filters.mag = nri::Filter::LINEAR;
+        samplerDesc.filters.mip = nri::Filter::LINEAR;
+        samplerDesc.filters.op = nri::FilterOp::AVERAGE;
+        samplerDesc.addressModes.u = nri::AddressMode::CLAMP_TO_EDGE;
+        samplerDesc.addressModes.v = nri::AddressMode::CLAMP_TO_EDGE;
+        samplerDesc.addressModes.w = nri::AddressMode::CLAMP_TO_EDGE;
+        samplerDesc.mipMin = 0.0f;
+        samplerDesc.mipMax = 1.0f;
+        if (core.CreateSampler(*device, samplerDesc, textSampler) != nri::Result::SUCCESS) {
+            OS::IO::O::log("Atmosphere", "CreateTextResources", "CreateSampler failed");
+            textSampler = nullptr;
+            return false;
+        }
+
+        nri::DescriptorRangeDesc ranges[2] = {};
+        ranges[0].baseRegisterIndex = 0;
+        ranges[0].descriptorNum = 1;
+        ranges[0].descriptorType = nri::DescriptorType::SAMPLER;
+        ranges[0].shaderStages = nri::StageBits::FRAGMENT_SHADER;
+        ranges[1].baseRegisterIndex = 0;
+        ranges[1].descriptorNum = 1;
+        ranges[1].descriptorType = nri::DescriptorType::TEXTURE;
+        ranges[1].shaderStages = nri::StageBits::FRAGMENT_SHADER;
+
+        nri::DescriptorSetDesc setDesc = {};
+        setDesc.registerSpace = 0;
+        setDesc.ranges = ranges;
+        setDesc.rangeNum = 2;
+
+        nri::RootConstantDesc rootConstant = {};
+        rootConstant.registerIndex = 0;
+        rootConstant.size = sizeof(float) * 2;
+        rootConstant.shaderStages = nri::StageBits::VERTEX_SHADER;
+
+        nri::PipelineLayoutDesc layoutDesc = {};
+        layoutDesc.rootRegisterSpace = 0;
+        layoutDesc.rootConstants = &rootConstant;
+        layoutDesc.rootConstantNum = 1;
+        layoutDesc.descriptorSets = &setDesc;
+        layoutDesc.descriptorSetNum = 1;
+        layoutDesc.shaderStages = nri::StageBits::VERTEX_SHADER | nri::StageBits::FRAGMENT_SHADER;
+        if (core.CreatePipelineLayout(*device, layoutDesc, textLayout) != nri::Result::SUCCESS) {
+            OS::IO::O::log("Atmosphere", "CreateTextResources", "CreatePipelineLayout failed");
+            core.DestroyDescriptor(textSampler);
+            textSampler = nullptr;
+            textLayout = nullptr;
+            return false;
+        }
+
+        nri::DescriptorPoolDesc poolDesc = {};
+        poolDesc.descriptorSetMaxNum = 32;
+        poolDesc.samplerMaxNum = 1;
+        poolDesc.textureMaxNum = 32;
+        if (core.CreateDescriptorPool(*device, poolDesc, texturePool) != nri::Result::SUCCESS) {
+            OS::IO::O::log("Atmosphere", "CreateTextResources", "CreateDescriptorPool failed");
+            core.DestroyPipelineLayout(textLayout);
+            core.DestroyDescriptor(textSampler);
+            textLayout = nullptr;
+            textSampler = nullptr;
+            texturePool = nullptr;
+            return false;
+        }
+
+        return true;
+    }
+
+    // -----------------------------------------------------------------------
+    // Upload host RGBA8 pixels into a texture. Three steps because the
+    // synchronous host copy needs the image in GENERAL / HOST_WRITE, and the
+    // shader needs it in SHADER_RESOURCE afterwards:
+    //   barrier UNDEFINED -> GENERAL, host copy, barrier GENERAL -> SHADER_RESOURCE.
+    // -----------------------------------------------------------------------
+    bool C::UploadTexture(TextureResource& r, uint32_t width, uint32_t height,
+                          const uint8_t* rgbaPixels) {
+        nri::CommandAllocator* alloc = nullptr;
+        nri::CommandBuffer* cmd = nullptr;
+        if (core.CreateCommandAllocator(*queue, alloc) != nri::Result::SUCCESS) {
+            OS::IO::O::log("Atmosphere", "UploadTexture", "CreateCommandAllocator failed");
+            return false;
+        }
+        if (core.CreateCommandBuffer(*alloc, cmd) != nri::Result::SUCCESS) {
+            OS::IO::O::log("Atmosphere", "UploadTexture", "CreateCommandBuffer failed");
+            core.DestroyCommandAllocator(alloc);
+            return false;
+        }
+
+        auto recordBarrier = [&](nri::AccessBits beforeAccess, nri::Layout beforeLayout,
+                                 nri::StageBits beforeStages, nri::AccessBits afterAccess,
+                                 nri::Layout afterLayout, nri::StageBits afterStages) -> bool {
+            core.ResetCommandAllocator(*alloc);
+            if (core.BeginCommandBuffer(*cmd, nullptr) != nri::Result::SUCCESS) return false;
+
+            nri::TextureBarrierDesc barrier = {};
+            barrier.texture = r.texture;
+            barrier.before.access = beforeAccess;
+            barrier.before.layout = beforeLayout;
+            barrier.before.stages = beforeStages;
+            barrier.after.access = afterAccess;
+            barrier.after.layout = afterLayout;
+            barrier.after.stages = afterStages;
+            barrier.mipNum = 1;
+            barrier.layerNum = 1;
+            barrier.planes = nri::PlaneBits::COLOR;
+
+            nri::BarrierDesc barriers = {};
+            barriers.textures = &barrier;
+            barriers.textureNum = 1;
+            core.CmdBarrier(*cmd, barriers);
+
+            if (core.EndCommandBuffer(*cmd) != nri::Result::SUCCESS) return false;
+
+            const nri::CommandBuffer* cmds[1] = { cmd };
+            nri::QueueSubmitDesc submit = {};
+            submit.commandBuffers = cmds;
+            submit.commandBufferNum = 1;
+            if (core.QueueSubmit(*queue, submit) != nri::Result::SUCCESS) return false;
+            core.QueueWaitIdle(queue);
+            return true;
+        };
+
+        bool ok = recordBarrier(nri::AccessBits::NONE, nri::Layout::UNDEFINED, nri::StageBits::NONE,
+                                nri::AccessBits::HOST_WRITE, nri::Layout::GENERAL, nri::StageBits::HOST);
+        if (ok) {
+            nri::UploadHostMemoryToTextureDesc upload = {};
+            upload.srcData = rgbaPixels;
+            upload.dstTexture = r.texture;
+            upload.dstRegion.x = 0;
+            upload.dstRegion.y = 0;
+            upload.dstRegion.z = 0;
+            upload.dstRegion.width = width;
+            upload.dstRegion.height = height;
+            upload.dstRegion.depth = 1;
+            upload.dstRegion.mipOffset = 0;
+            upload.dstRegion.layerOffset = 0;
+            upload.dstRegion.planes = nri::PlaneBits::COLOR;
+            upload.srcRowPitch = width * 4;
+            ok = core.UploadHostMemoryToTexture(*queue, &upload, 1) == nri::Result::SUCCESS;
+            if (!ok) OS::IO::O::log("Atmosphere", "UploadTexture", "UploadHostMemoryToTexture failed");
+        }
+        if (ok) {
+            ok = recordBarrier(nri::AccessBits::HOST_WRITE, nri::Layout::GENERAL, nri::StageBits::HOST,
+                               nri::AccessBits::SHADER_RESOURCE, nri::Layout::SHADER_RESOURCE,
+                               nri::StageBits::FRAGMENT_SHADER);
+        }
+
+        core.DestroyCommandBuffer(cmd);
+        core.DestroyCommandAllocator(alloc);
+        return ok;
+    }
+
+    uint64_t C::CreateTexture(uint32_t width, uint32_t height, const uint8_t* rgbaPixels) {
+        if (!device || !rgbaPixels || width == 0 || height == 0) return 0;
+        if (!textLayout && !CreateTextResources()) return 0;
+
+        TextureResource r = {};
+        r.width = width;
+        r.height = height;
+
+        nri::TextureDesc desc = {};
+        desc.type = nri::TextureType::TEXTURE_2D;
+        desc.usage = nri::TextureUsageBits::SHADER_RESOURCE | nri::TextureUsageBits::HOST_TRANSFER;
+        desc.format = nri::Format::RGBA8_UNORM;
+        desc.width = width;
+        desc.height = height;
+        desc.mipNum = 1;
+        desc.layerNum = 1;
+        desc.sampleNum = 1;
+        if (core.CreateCommittedTexture(*device, nri::MemoryLocation::DEVICE, 0.0f,
+                                        desc, r.texture) != nri::Result::SUCCESS) {
+            OS::IO::O::log("Atmosphere", "CreateTexture", "CreateCommittedTexture failed");
+            return 0;
+        }
+
+        nri::TextureViewDesc viewDesc = {};
+        viewDesc.texture = r.texture;
+        viewDesc.type = nri::TextureView::TEXTURE;
+        viewDesc.format = nri::Format::RGBA8_UNORM;
+        viewDesc.mipNum = 1;
+        viewDesc.layerNum = 1;
+        viewDesc.planes = nri::PlaneBits::COLOR;
+        if (core.CreateTextureView(viewDesc, r.view) != nri::Result::SUCCESS) {
+            OS::IO::O::log("Atmosphere", "CreateTexture", "CreateTextureView failed");
+            core.DestroyTexture(r.texture);
+            return 0;
+        }
+
+        if (!UploadTexture(r, width, height, rgbaPixels)) {
+            core.DestroyDescriptor(r.view);
+            core.DestroyTexture(r.texture);
+            return 0;
+        }
+
+        if (core.AllocateDescriptorSets(*texturePool, *textLayout, 0, &r.set, 1, 0) != nri::Result::SUCCESS) {
+            OS::IO::O::log("Atmosphere", "CreateTexture", "AllocateDescriptorSets failed");
+            core.DestroyDescriptor(r.view);
+            core.DestroyTexture(r.texture);
+            return 0;
+        }
+
+        const nri::Descriptor* samplerPtr = textSampler;
+        nri::UpdateDescriptorRangeDesc update[2] = {};
+        update[0].descriptorSet = r.set;
+        update[0].rangeIndex = 0;
+        update[0].baseDescriptor = 0;
+        update[0].descriptors = &samplerPtr;
+        update[0].descriptorNum = 1;
+
+        const nri::Descriptor* viewPtr = r.view;
+        update[1].descriptorSet = r.set;
+        update[1].rangeIndex = 1;
+        update[1].baseDescriptor = 0;
+        update[1].descriptors = &viewPtr;
+        update[1].descriptorNum = 1;
+        core.UpdateDescriptorRanges(update, 2);
+
+        uint64_t id = nextTextureId++;
+        textureResources[id] = r;
+        OS::IO::O::log("Atmosphere", "CreateTexture", "Texture %llu %ux%u",
+                       (unsigned long long)id, width, height);
+        return id;
+    }
+
+    void C::DestroyTexture(uint64_t textureId) {
+        auto it = textureResources.find(textureId);
+        if (it == textureResources.end()) return;
+        TextureResource& r = it->second;
+        // The descriptor set lives in the pool (not individually destroyed);
+        // the view and texture do.
+        if (r.view) core.DestroyDescriptor(r.view);
+        if (r.texture) core.DestroyTexture(r.texture);
+        textureResources.erase(it);
+        if (textTextureId == textureId) textTextureId = 0;
+    }
+
+    // -----------------------------------------------------------------------
+    // The text pipeline: textured alpha-blended quads. Uses the global text
+    // layout; only the pipeline is built per target (the colour format binds it).
+    // -----------------------------------------------------------------------
+    bool C::CreateTextPipeline(Target& t, const nri::Texture* image) {
+        if (!textLayout && !CreateTextResources()) return false;
+
+        nri::Format format = core.GetTextureDesc(*image).format;
+
+        std::ifstream file(ShaderRoot() + "text.spv",
+                           std::ios::binary | std::ios::ate);
+        if (!file) {
+            OS::IO::O::log("Atmosphere", "CreateTextPipeline", "cannot open text.spv");
+            return false;
+        }
+        std::streamsize size = file.tellg();
+        file.seekg(0, std::ios::beg);
+        std::vector<char> code((size_t)size);
+        if (!file.read(code.data(), size)) {
+            OS::IO::O::log("Atmosphere", "CreateTextPipeline", "cannot read text.spv");
+            return false;
+        }
+
+        nri::ShaderDesc shaders[2] = {};
+        shaders[0].stage = nri::StageBits::VERTEX_SHADER;
+        shaders[0].bytecode = code.data();
+        shaders[0].size = (uint64_t)code.size();
+        shaders[0].entryPointName = "vsMain";
+        shaders[1].stage = nri::StageBits::FRAGMENT_SHADER;
+        shaders[1].bytecode = code.data();
+        shaders[1].size = (uint64_t)code.size();
+        shaders[1].entryPointName = "fsMain";
+
+        // Vertex layout: pos float2 @0, uv float2 @8, colour float4 @16.
+        nri::VertexAttributeDesc attributes[3] = {};
+        attributes[0].d3d.semanticName = "POSITION";
+        attributes[0].d3d.semanticIndex = 0;
+        attributes[0].vk.location = 0;
+        attributes[0].offset = 0;
+        attributes[0].format = nri::Format::RG32_SFLOAT;
+        attributes[0].streamIndex = 0;
+        attributes[1].d3d.semanticName = "TEXCOORD";
+        attributes[1].d3d.semanticIndex = 0;
+        attributes[1].vk.location = 1;
+        attributes[1].offset = 8;
+        attributes[1].format = nri::Format::RG32_SFLOAT;
+        attributes[1].streamIndex = 0;
+        attributes[2].d3d.semanticName = "COLOR";
+        attributes[2].d3d.semanticIndex = 0;
+        attributes[2].vk.location = 2;
+        attributes[2].offset = 16;
+        attributes[2].format = nri::Format::RGBA32_SFLOAT;
+        attributes[2].streamIndex = 0;
+
+        nri::VertexStreamDesc stream = {};
+        stream.bindingSlot = 0;
+        stream.stepRate = nri::VertexStreamStepRate::PER_VERTEX;
+        stream.stride = sizeof(TextVertex);
+
+        nri::VertexInputDesc vertexInput = {};
+        vertexInput.attributes = attributes;
+        vertexInput.attributeNum = 3;
+        vertexInput.streams = &stream;
+        vertexInput.streamNum = 1;
+
+        nri::InputAssemblyDesc inputAssembly = {};
+        inputAssembly.topology = nri::Topology::TRIANGLE_LIST;
+        inputAssembly.primitiveRestart = nri::PrimitiveRestart::DISABLED;
+
+        nri::RasterizationDesc rasterization = {};
+        rasterization.fillMode = nri::FillMode::SOLID;
+        rasterization.cullMode = nri::CullMode::NONE;
+
+        nri::MultisampleDesc multisample = {};
+        multisample.sampleNum = 1;
+        multisample.sampleMask = nri::ALL;
+
+        nri::ColorAttachmentDesc colour = {};
+        colour.format = format;
+        colour.colorWriteMask = nri::ColorWriteBits::RGBA;
+        colour.blendEnabled = true;
+        colour.colorBlend.srcFactor = nri::BlendFactor::SRC_ALPHA;
+        colour.colorBlend.dstFactor = nri::BlendFactor::ONE_MINUS_SRC_ALPHA;
+        colour.colorBlend.op = nri::BlendOp::ADD;
+        colour.alphaBlend.srcFactor = nri::BlendFactor::ONE;
+        colour.alphaBlend.dstFactor = nri::BlendFactor::ONE_MINUS_SRC_ALPHA;
+        colour.alphaBlend.op = nri::BlendOp::ADD;
+
+        nri::OutputMergerDesc outputMerger = {};
+        outputMerger.colors = &colour;
+        outputMerger.colorNum = 1;
+        outputMerger.depth = {};
+        outputMerger.depth.compareOp = nri::CompareOp::NONE;
+        outputMerger.depth.write = false;
+        outputMerger.depth.boundsTest = false;
+        outputMerger.depthStencilFormat = nri::Format::D32_SFLOAT;
+
+        nri::GraphicsPipelineDesc desc = {};
+        desc.pipelineLayout = textLayout;
+        desc.vertexInput = &vertexInput;
+        desc.inputAssembly = inputAssembly;
+        desc.rasterization = rasterization;
+        desc.multisample = &multisample;
+        desc.outputMerger = outputMerger;
+        desc.shaders = shaders;
+        desc.shaderNum = 2;
+
+        nri::Result result = core.CreateGraphicsPipeline(*device, desc, t.textPipeline);
+        if (result != nri::Result::SUCCESS) {
+            OS::IO::O::log("Atmosphere", "CreateTextPipeline", "CreateGraphicsPipeline failed ('%d')", (int)result);
+            return false;
+        }
+
+        OS::IO::O::log("Atmosphere", "CreateTextPipeline", "Text pipeline ready (format %d)", (int)format);
+        return true;
+    }
+
+    bool C::EnsureTextVertexBuffer(uint32_t vertexCount) {
+        uint64_t needed = (uint64_t)vertexCount * sizeof(TextVertex);
+        if (textVertexBuffer && textVertexBufferCapacity >= needed) return true;
+
+        if (textVertexBuffer) {
+            core.DestroyBuffer(textVertexBuffer);
+            textVertexBuffer = nullptr;
+            textVertexBufferCapacity = 0;
+        }
+
+        uint64_t capacity = needed < 65536 ? 65536 : needed * 2;
+        nri::BufferDesc desc = {};
+        desc.size = capacity;
+        desc.structureStride = 0;
+        desc.usage = nri::BufferUsageBits::VERTEX;
+        desc.byteAddress = false;
+
+        if (core.CreateCommittedBuffer(*device, nri::MemoryLocation::HOST_UPLOAD,
+                                       1.0f, desc, textVertexBuffer) != nri::Result::SUCCESS) {
+            OS::IO::O::log("Atmosphere", "EnsureTextVertexBuffer", "CreateCommittedBuffer failed");
+            textVertexBuffer = nullptr;
+            textVertexBufferCapacity = 0;
+            return false;
+        }
+        textVertexBufferCapacity = capacity;
         return true;
     }
 
@@ -1367,6 +1780,25 @@ namespace Prime::Atmosphere {
             }
         }
 
+        // ---- text batch upload ---------------------------------------------
+        uint32_t textVertexCount = 0;
+        if (!textBatch.empty()) {
+            textVertexCount = (uint32_t)textBatch.size();
+            if (EnsureTextVertexBuffer(textVertexCount)) {
+                uint64_t bytes = (uint64_t)textVertexCount * sizeof(TextVertex);
+                void* mapped = core.MapBuffer(*textVertexBuffer, 0, bytes);
+                if (mapped) {
+                    memcpy(mapped, textBatch.data(), (size_t)bytes);
+                    core.UnmapBuffer(*textVertexBuffer);
+                } else {
+                    OS::IO::O::log("Atmosphere", "PresentWindow", "MapBuffer (text) failed");
+                    textVertexCount = 0;
+                }
+            } else {
+                textVertexCount = 0;
+            }
+        }
+
         // Acquire the next image. OUT_OF_DATE means the window changed size and
         // the swapchain has to be rebuilt; NOT_READY means try again next frame.
         // Neither is fatal, which is why this returns false instead of throwing.
@@ -1449,6 +1881,12 @@ namespace Prime::Atmosphere {
         if (!target.vectorTried) {
             target.vectorTried = true;
             CreateVectorPipeline(target, textures[textureIndex]);
+        }
+
+        // The text pipeline, same rule.
+        if (!target.textTried) {
+            target.textTried = true;
+            CreateTextPipeline(target, textures[textureIndex]);
         }
 
         // The composite's resources, same one-attempt rule and its own flag. The
@@ -1629,6 +2067,53 @@ namespace Prime::Atmosphere {
             core.CmdDraw(*s.commandBuffer, vectorDraw);
         }
 
+        // ---- text batch ----------------------------------------------------
+        // After the vector batch: UI and labels sit on top of the canvas.
+        if (target.textPipeline && textVertexCount > 0 && textVertexBuffer && textTextureId != 0) {
+            auto tex = textureResources.find(textTextureId);
+            if (tex != textureResources.end() && tex->second.set) {
+                core.CmdSetPipeline(*s.commandBuffer, *target.textPipeline);
+                core.CmdSetPipelineLayout(*s.commandBuffer, nri::BindPoint::GRAPHICS, *textLayout);
+
+                nri::SetDescriptorSetDesc setBind = {};
+                setBind.setIndex = 0;
+                setBind.descriptorSet = tex->second.set;
+                setBind.bindPoint = nri::BindPoint::GRAPHICS;
+                core.CmdSetDescriptorSet(*s.commandBuffer, setBind);
+
+                nri::Viewport viewport = {};
+                viewport.width = (float)target.width;
+                viewport.height = (float)target.height;
+                viewport.depthMin = 0.0f;
+                viewport.depthMax = 1.0f;
+                viewport.originBottomLeft = false;
+                core.CmdSetViewports(*s.commandBuffer, &viewport, 1);
+
+                nri::Rect scissor = {};
+                scissor.width = target.width;
+                scissor.height = target.height;
+                core.CmdSetScissors(*s.commandBuffer, &scissor, 1);
+
+                nri::VertexBufferDesc vertexBuffer = {};
+                vertexBuffer.buffer = textVertexBuffer;
+                vertexBuffer.offset = 0;
+                vertexBuffer.stride = sizeof(TextVertex);
+                core.CmdSetVertexBuffers(*s.commandBuffer, 0, &vertexBuffer, 1);
+
+                float viewportSize[2] = { (float)target.width, (float)target.height };
+                nri::SetRootConstantsDesc constants = {};
+                constants.rootConstantIndex = 0;
+                constants.data = viewportSize;
+                constants.size = sizeof(viewportSize);
+                core.CmdSetRootConstants(*s.commandBuffer, constants);
+
+                nri::DrawDesc textDraw = {};
+                textDraw.vertexNum = textVertexCount;
+                textDraw.instanceNum = 1;
+                core.CmdDraw(*s.commandBuffer, textDraw);
+            }
+        }
+
         core.CmdEndRendering(*s.commandBuffer);
 
         // ---- COMPOSITE -----------------------------------------------------
@@ -1760,6 +2245,21 @@ namespace Prime::Atmosphere {
                 px(490, 350, "blob");
                 px(670, 410, "triangle");
                 px(760, 360, "circle-over-triangle");
+
+                // ASCII dump of the app-title region: proves the glyphs were
+                // sampled from the atlas (bright = glyph coverage).
+                printf("[Animate] [text] app title region 10..110 x 6..22:\n");
+                for (uint32_t y = 6; y < 22; ++y) {
+                    char line[104];
+                    int n = 0;
+                    for (uint32_t x = 10; x < 110; ++x) {
+                        const uint8_t* p = &pixels[((size_t)y * w + x) * 4];
+                        int lum = (int)p[0] + p[1] + p[2];
+                        line[n++] = lum > 500 ? '#' : (lum > 150 ? '+' : ' ');
+                    }
+                    line[n] = '\0';
+                    printf("  |%s|\n", line);
+                }
                 fflush(stdout);
             } else {
                 printf("[Atmosphere] [readback] ReadbackTextureToHostMemory failed (%d)\n", (int)rb);

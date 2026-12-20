@@ -117,6 +117,26 @@ namespace Prime::Atmosphere {
     }
     size_t VectorBatchSize() const { return vectorBatch.size(); }
 
+    // ---- textured quads (text / UI images) --------------------------------
+    // A sampled RGBA8 texture uploaded from host pixels (e.g. the font atlas).
+    // Returns 0 on failure. The texture stays in SHADER_RESOURCE layout and
+    // is bound at descriptor set 0 (sampler binding 0, texture binding 1).
+    uint64_t CreateTexture(uint32_t width, uint32_t height, const uint8_t* rgbaPixels);
+    void DestroyTexture(uint64_t textureId);
+
+    struct TextVertex {
+        float x, y;         // target pixels
+        float u, v;         // texture UV
+        float r, g, b, a;   // colour
+    };
+    void ClearTextBatch() { textBatch.clear(); }
+    void AddTextVertices(const TextVertex* verts, uint32_t count) {
+        textBatch.insert(textBatch.end(), verts, verts + count);
+    }
+    // Which texture the text batch draws with. Set before PresentWindow.
+    void SetTextTexture(uint64_t textureId) { textTextureId = textureId; }
+    size_t TextBatchSize() const { return textBatch.size(); }
+
     private:
         static const uint32_t aDescriptionCount = 8;
         nri::AdapterDesc aDesc[aDescriptionCount] = {};
@@ -196,6 +216,11 @@ namespace Prime::Atmosphere {
             nri::Pipeline* vectorPipeline = nullptr;
             bool vectorTried = false;
 
+            // The text pipeline (textured alpha-blended quads). It uses the
+            // global text layout, so only the pipeline is per-target.
+            nri::Pipeline* textPipeline = nullptr;
+            bool textTried = false;
+
             // The sampler and descriptor set the composite pass binds. The set
             // points at colourSampleView, so it is re-made whenever the target is.
             nri::Descriptor* compositeSampler = nullptr;
@@ -264,8 +289,47 @@ namespace Prime::Atmosphere {
         nri::Buffer* vectorBuffer = nullptr;
         uint64_t vectorBufferCapacity = 0;
 
+        // ---- TEXT BATCH / TEXTURES ------------------------------------------
+        // A texture uploaded from host pixels plus its sampling view and
+        // descriptor set. Ids are stable; 0 means "none".
+        struct TextureResource {
+            nri::Texture* texture = nullptr;
+            nri::Descriptor* view = nullptr;
+            nri::DescriptorSet* set = nullptr;
+            uint32_t width = 0, height = 0;
+        };
+        std::unordered_map<uint64_t, TextureResource> textureResources;
+        uint64_t nextTextureId = 1;
+
+        std::vector<TextVertex> textBatch;
+        nri::Buffer* textVertexBuffer = nullptr;
+        uint64_t textVertexBufferCapacity = 0;
+        uint64_t textTextureId = 0;
+
+        // Global (not target-bound) text resources: sampler (a descriptor),
+        // pipeline layout with one descriptor set (sampler+texture) and root
+        // constant #0, and the descriptor pool the per-texture sets come from.
+        nri::Descriptor* textSampler = nullptr;
+        nri::PipelineLayout* textLayout = nullptr;
+        nri::DescriptorPool* texturePool = nullptr;
+
         bool Enumerate();
         bool CreateDevice();
+
+        // Builds the global text sampler / layout / descriptor pool, lazily.
+        bool CreateTextResources();
+
+        // Builds the text pipeline against one target's colour format.
+        bool CreateTextPipeline(Target& t, const nri::Texture* image);
+
+        // Makes sure the dynamic text vertex buffer can hold vertexCount
+        // vertices, growing it if needed.
+        bool EnsureTextVertexBuffer(uint32_t vertexCount);
+
+        // Transitions a fresh texture to GENERAL/HOST_WRITE, uploads the
+        // pixels synchronously, then moves it to SHADER_RESOURCE.
+        bool UploadTexture(TextureResource& r, uint32_t width, uint32_t height,
+                           const uint8_t* rgbaPixels);
 
         // Builds the vector pipeline (vertex input + root constants + alpha
         // blend) against one target's colour format. One attempt, like the
