@@ -1004,7 +1004,9 @@ namespace Prime::Atmosphere {
 
         nri::DescriptorPoolDesc poolDesc = {};
         poolDesc.descriptorSetMaxNum = 32;
-        poolDesc.samplerMaxNum = 1;
+        // One sampler per texture set (each set binds its own sampler+texture),
+        // so the sampler budget must match the set/texture budget.
+        poolDesc.samplerMaxNum = 32;
         poolDesc.textureMaxNum = 32;
         if (core.CreateDescriptorPool(*device, poolDesc, texturePool) != nri::Result::SUCCESS) {
             OS::IO::O::log("Atmosphere", "CreateTextResources", "CreateDescriptorPool failed");
@@ -1872,15 +1874,34 @@ namespace Prime::Atmosphere {
             }
         }
 
-        // ---- text batch upload ---------------------------------------------
+        // ---- text/image batch upload ---------------------------------------
+        // All runs are uploaded into one dynamic buffer back to back; the draw
+        // loop below re-binds the descriptor set per run and offsets the
+        // vertex buffer, so text and images on different textures can share a
+        // frame.
         uint32_t textVertexCount = 0;
-        if (!textBatch.empty()) {
-            textVertexCount = (uint32_t)textBatch.size();
+        std::vector<uint32_t> textRunFirstVertex;
+        std::vector<uint32_t> textRunVertexCount;
+        std::vector<uint64_t> textRunTexture;
+        if (!textRuns.empty()) {
+            uint32_t total = 0;
+            for (const TextRun& run : textRuns) {
+                textRunFirstVertex.push_back(total);
+                textRunVertexCount.push_back((uint32_t)run.vertices.size());
+                textRunTexture.push_back(run.textureId);
+                total += (uint32_t)run.vertices.size();
+            }
+            textVertexCount = total;
             if (EnsureTextVertexBuffer(textVertexCount)) {
                 uint64_t bytes = (uint64_t)textVertexCount * sizeof(TextVertex);
                 void* mapped = core.MapBuffer(*textVertexBuffer, 0, bytes);
                 if (mapped) {
-                    memcpy(mapped, textBatch.data(), (size_t)bytes);
+                    uint8_t* dst = (uint8_t*)mapped;
+                    for (const TextRun& run : textRuns) {
+                        size_t runBytes = run.vertices.size() * sizeof(TextVertex);
+                        memcpy(dst, run.vertices.data(), runBytes);
+                        dst += runBytes;
+                    }
                     core.UnmapBuffer(*textVertexBuffer);
                 } else {
                     OS::IO::O::log("Atmosphere", "PresentWindow", "MapBuffer (text) failed");
@@ -2159,13 +2180,44 @@ namespace Prime::Atmosphere {
             core.CmdDraw(*s.commandBuffer, vectorDraw);
         }
 
-        // ---- text batch ----------------------------------------------------
-        // After the vector batch: UI and labels sit on top of the canvas.
-        if (target.textPipeline && textVertexCount > 0 && textVertexBuffer && textTextureId != 0) {
-            auto tex = textureResources.find(textTextureId);
-            if (tex != textureResources.end() && tex->second.set) {
-                core.CmdSetPipeline(*s.commandBuffer, *target.textPipeline);
-                core.CmdSetPipelineLayout(*s.commandBuffer, nri::BindPoint::GRAPHICS, *textLayout);
+        // ---- text/image batch ----------------------------------------------
+        // After the vector batch: UI, labels and images sit on top of the
+        // canvas. One draw per texture run: pipeline/layout/viewport/scissor
+        // are set once, then each run binds its own descriptor set and vertex
+        // buffer offset.
+        if (target.textPipeline && textVertexCount > 0 && textVertexBuffer) {
+            bool pipelineSet = false;
+            for (size_t run = 0; run < textRunVertexCount.size(); ++run) {
+                uint64_t textureId = textRunTexture[run];
+                if (textureId == 0 || textRunVertexCount[run] == 0) continue;
+                auto tex = textureResources.find(textureId);
+                if (tex == textureResources.end() || !tex->second.set) continue;
+
+                if (!pipelineSet) {
+                    core.CmdSetPipeline(*s.commandBuffer, *target.textPipeline);
+                    core.CmdSetPipelineLayout(*s.commandBuffer, nri::BindPoint::GRAPHICS, *textLayout);
+
+                    nri::Viewport viewport = {};
+                    viewport.width = (float)target.width;
+                    viewport.height = (float)target.height;
+                    viewport.depthMin = 0.0f;
+                    viewport.depthMax = 1.0f;
+                    viewport.originBottomLeft = false;
+                    core.CmdSetViewports(*s.commandBuffer, &viewport, 1);
+
+                    nri::Rect scissor = {};
+                    scissor.width = target.width;
+                    scissor.height = target.height;
+                    core.CmdSetScissors(*s.commandBuffer, &scissor, 1);
+
+                    float viewportSize[2] = { (float)target.width, (float)target.height };
+                    nri::SetRootConstantsDesc constants = {};
+                    constants.rootConstantIndex = 0;
+                    constants.data = viewportSize;
+                    constants.size = sizeof(viewportSize);
+                    core.CmdSetRootConstants(*s.commandBuffer, constants);
+                    pipelineSet = true;
+                }
 
                 nri::SetDescriptorSetDesc setBind = {};
                 setBind.setIndex = 0;
@@ -2173,34 +2225,14 @@ namespace Prime::Atmosphere {
                 setBind.bindPoint = nri::BindPoint::GRAPHICS;
                 core.CmdSetDescriptorSet(*s.commandBuffer, setBind);
 
-                nri::Viewport viewport = {};
-                viewport.width = (float)target.width;
-                viewport.height = (float)target.height;
-                viewport.depthMin = 0.0f;
-                viewport.depthMax = 1.0f;
-                viewport.originBottomLeft = false;
-                core.CmdSetViewports(*s.commandBuffer, &viewport, 1);
-
-                nri::Rect scissor = {};
-                scissor.width = target.width;
-                scissor.height = target.height;
-                core.CmdSetScissors(*s.commandBuffer, &scissor, 1);
-
                 nri::VertexBufferDesc vertexBuffer = {};
                 vertexBuffer.buffer = textVertexBuffer;
-                vertexBuffer.offset = 0;
+                vertexBuffer.offset = (uint64_t)textRunFirstVertex[run] * sizeof(TextVertex);
                 vertexBuffer.stride = sizeof(TextVertex);
                 core.CmdSetVertexBuffers(*s.commandBuffer, 0, &vertexBuffer, 1);
 
-                float viewportSize[2] = { (float)target.width, (float)target.height };
-                nri::SetRootConstantsDesc constants = {};
-                constants.rootConstantIndex = 0;
-                constants.data = viewportSize;
-                constants.size = sizeof(viewportSize);
-                core.CmdSetRootConstants(*s.commandBuffer, constants);
-
                 nri::DrawDesc textDraw = {};
-                textDraw.vertexNum = textVertexCount;
+                textDraw.vertexNum = textRunVertexCount[run];
                 textDraw.instanceNum = 1;
                 core.CmdDraw(*s.commandBuffer, textDraw);
             }

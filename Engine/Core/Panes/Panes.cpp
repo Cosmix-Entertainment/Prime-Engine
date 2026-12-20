@@ -44,7 +44,14 @@ namespace Prime::Panes {
             if (bottom) return SDL_HITTEST_RESIZE_BOTTOM;
 
             // No titlebar: an invisible top strip is the window's move handle.
-            if (area->y < kBorderlessDragStrip) return SDL_HITTEST_DRAGGABLE;
+            // Its right end can be excluded so app-drawn window buttons there
+            // receive clicks instead of dragging the window.
+            if (area->y < kBorderlessDragStrip) {
+                C* self = static_cast<C*>(data);
+                int inset = self ? self->GetDragStripRightInset() : 0;
+                if (inset > 0 && area->x >= w - inset) return SDL_HITTEST_NORMAL;
+                return SDL_HITTEST_DRAGGABLE;
+            }
             return SDL_HITTEST_NORMAL;
         }
 
@@ -127,7 +134,7 @@ namespace Prime::Panes {
         }
 
         if (borderless) {
-            if (SDL_SetWindowHitTest(sdlWindow, BorderlessHitTest, nullptr)) {
+            if (SDL_SetWindowHitTest(sdlWindow, BorderlessHitTest, this)) {
                 OS::IO::O::log("Panes", "Create Window",
                     "Borderless: hit-test installed (edge %dpx resize, top %dpx drag strip)",
                     kBorderlessEdge, kBorderlessDragStrip);

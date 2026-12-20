@@ -129,13 +129,25 @@ namespace Prime::Atmosphere {
         float u, v;         // texture UV
         float r, g, b, a;   // colour
     };
-    void ClearTextBatch() { textBatch.clear(); }
+    void ClearTextBatch() { textRuns.clear(); }
+    // The batch can span several textures: SetTextTexture selects which one
+    // subsequent AddTextVertices calls use, and a texture change starts a new
+    // run. That lets text (font atlas) and images (icon textures) share a frame.
     void AddTextVertices(const TextVertex* verts, uint32_t count) {
-        textBatch.insert(textBatch.end(), verts, verts + count);
+        if (count == 0) return;
+        if (textRuns.empty() || textRuns.back().textureId != textTextureId) {
+            textRuns.push_back(TextRun{textTextureId, {}});
+        }
+        std::vector<TextVertex>& run = textRuns.back().vertices;
+        run.insert(run.end(), verts, verts + count);
     }
-    // Which texture the text batch draws with. Set before PresentWindow.
+    // Which texture subsequent AddTextVertices calls draw with.
     void SetTextTexture(uint64_t textureId) { textTextureId = textureId; }
-    size_t TextBatchSize() const { return textBatch.size(); }
+    size_t TextBatchSize() const {
+        size_t n = 0;
+        for (const TextRun& run : textRuns) n += run.vertices.size();
+        return n;
+    }
 
     private:
         static const uint32_t aDescriptionCount = 8;
@@ -301,10 +313,15 @@ namespace Prime::Atmosphere {
         std::unordered_map<uint64_t, TextureResource> textureResources;
         uint64_t nextTextureId = 1;
 
-        std::vector<TextVertex> textBatch;
+        // One run per texture: contiguous vertices sharing textTextureId.
+        struct TextRun {
+            uint64_t textureId = 0;
+            std::vector<TextVertex> vertices;
+        };
+        std::vector<TextRun> textRuns;
         nri::Buffer* textVertexBuffer = nullptr;
         uint64_t textVertexBufferCapacity = 0;
-        uint64_t textTextureId = 0;
+        uint64_t textTextureId = 0;   // texture selected by SetTextTexture
 
         // Global (not target-bound) text resources: sampler (a descriptor),
         // pipeline layout with one descriptor set (sampler+texture) and root

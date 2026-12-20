@@ -41,6 +41,8 @@ VSOut vsMain(VSIn v) {
 
 [shader("fragment")]
 float4 fsMain(VSOut i) : SV_Target {
-    float coverage = atlasTexture.Sample(atlasSampler, i.uv).a;
-    return float4(i.colour.rgb, i.colour.a * coverage);
+    float4 texel = atlasTexture.Sample(atlasSampler, i.uv);
+    // RGB is multiplied by the vertex colour: a white atlas (text glyphs)
+    // takes the tint, a coloured texture (icons/images) draws its own colours.
+    return float4(texel.rgb * i.colour.rgb, texel.a * i.colour.a);
 }

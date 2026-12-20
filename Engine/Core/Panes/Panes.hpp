@@ -90,6 +90,12 @@ namespace Prime::Panes {
         void SetBorderless(bool b) { borderless = b; }
         bool GetBorderless() const { return borderless; }
 
+        // Width of the right end of the top drag strip that is NOT draggable,
+        // so app-drawn controls there (window buttons) receive clicks. Edge
+        // and corner resize zones still win over this. Call before CreateWindow.
+        void SetDragStripRightInset(int px) { dragStripRightInset = px; }
+        int GetDragStripRightInset() const { return dragStripRightInset; }
+
         NWindow* CreateWindow(int width, int height, float r, float g, float b, const char *title = "Default");
         void DestroyWindow(NWindow *window);
 
@@ -99,6 +105,7 @@ namespace Prime::Panes {
 
             InputState input;
             bool borderless = false;
+            int dragStripRightInset = 0;
     };
 
 }
