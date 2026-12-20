@@ -1826,14 +1826,42 @@ namespace Prime::Atmosphere {
         // Safe here: the fence wait above means the previous frame is done
         // reading the dynamic vertex buffer, and this frame's recording has
         // not started. Map -> copy -> unmap, then the draw below uses it.
+        //
+        // WINDOW BORDER: every window's own target gets a 3px #008cff frame
+        // drawn on top of everything, appended after the app's vertices so
+        // painter's order puts it last. It is window chrome, not content, so
+        // RenderTexture targets (not the window's own) do not get it. Drawing
+        // it into the target (rather than only in the composite pass) means
+        // the pixel readback sees it too, and a window that draws nothing
+        // still shows its border.
+        std::vector<VectorVertex> uploadVertices;
+        uploadVertices.reserve(vectorBatch.size() + 24);
+        uploadVertices.insert(uploadVertices.end(), vectorBatch.begin(), vectorBatch.end());
+        if (&target == &s.own && s.width > 0 && s.height > 0) {
+            const float w = (float)s.width, h = (float)s.height;
+            const float bw = 3.0f;
+            const float br = 0.0f, bg = 140.0f / 255.0f, bb = 1.0f;   // #008cff
+            auto quad = [&](float x0, float y0, float x1, float y1) {
+                VectorVertex v[6] = {
+                    {x0, y0, br, bg, bb, 1.0f}, {x1, y0, br, bg, bb, 1.0f}, {x1, y1, br, bg, bb, 1.0f},
+                    {x0, y0, br, bg, bb, 1.0f}, {x1, y1, br, bg, bb, 1.0f}, {x0, y1, br, bg, bb, 1.0f},
+                };
+                uploadVertices.insert(uploadVertices.end(), v, v + 6);
+            };
+            quad(0.0f, 0.0f, w, bw);              // top
+            quad(0.0f, h - bw, w, h);             // bottom
+            quad(0.0f, bw, bw, h - bw);           // left
+            quad(w - bw, bw, w, h - bw);          // right
+        }
+
         uint32_t vectorVertexCount = 0;
-        if (!vectorBatch.empty()) {
-            vectorVertexCount = (uint32_t)vectorBatch.size();
+        if (!uploadVertices.empty()) {
+            vectorVertexCount = (uint32_t)uploadVertices.size();
             if (EnsureVectorBuffer(vectorVertexCount)) {
                 uint64_t bytes = (uint64_t)vectorVertexCount * sizeof(VectorVertex);
                 void* mapped = core.MapBuffer(*vectorBuffer, 0, bytes);
                 if (mapped) {
-                    memcpy(mapped, vectorBatch.data(), (size_t)bytes);
+                    memcpy(mapped, uploadVertices.data(), (size_t)bytes);
                     core.UnmapBuffer(*vectorBuffer);
                 } else {
                     OS::IO::O::log("Atmosphere", "PresentWindow", "MapBuffer failed");
