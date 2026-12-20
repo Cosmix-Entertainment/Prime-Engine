@@ -72,8 +72,12 @@ namespace Prime::Panes {
         bool noGl = getenv("PRIME_NO_GL") != nullptr
                     || (driver && SDL_strcmp(driver, "wayland") == 0);
 
+        // RESIZABLE: without this flag SDL creates a fixed-size window and the
+        // compositor refuses to resize it. Atmosphere tracks the new pixel
+        // size every frame and rebuilds the swapchain, so the flag is all the
+        // window needs to opt into resizing.
         SDL_Window *sdlWindow = SDL_CreateWindow(title, width, height,
-            noGl ? 0 : SDL_WINDOW_OPENGL);
+            SDL_WINDOW_RESIZABLE | (noGl ? 0 : SDL_WINDOW_OPENGL));
 
         if (!sdlWindow) {
             OS::IO::O::log("Panes", "Create Window", "SDL_CreateWindow failed '%s'", SDL_GetError());
