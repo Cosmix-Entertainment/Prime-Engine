@@ -243,13 +243,6 @@ namespace Prime::Atmosphere {
             nri::Fence* releaseSemaphore = nullptr;
             uint32_t width = 0, height = 0;
 
-            // Resize coalescing: the compositor animates an interactive resize
-            // through many intermediate sizes, one per frame. Rebuilding the
-            // swapchain for each is wasted work, so a changed size is recorded
-            // here and only rebuilt once it holds still for two frames.
-            int pendingWidth = 0, pendingHeight = 0;
-            int pendingStableFrames = 0;
-
             // The native handle, kept so a stale swapchain can be REBUILT.
             // OUT_OF_DATE is not a one-off: once the window manager applies the
             // size SDL asked for, the swapchain is out of date on EVERY frame

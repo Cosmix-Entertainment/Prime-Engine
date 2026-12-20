@@ -1715,8 +1715,12 @@ namespace Prime::Atmosphere {
         s.swapChain = nullptr;
         s.acquireSemaphore = s.releaseSemaphore = nullptr;
 
+        // PIXELS, not logical size: a swapchain is measured in pixels, and on a
+        // scaled display the two differ. PresentWindow compares against
+        // SDL_GetWindowSizeInPixels, so the rebuild must use the same measure
+        // or the two disagree and rebuild every frame.
         int width = 0, height = 0;
-        SDL_GetWindowSize((SDL_Window*)window, &width, &height);
+        SDL_GetWindowSizeInPixels((SDL_Window*)window, &width, &height);
         if (width <= 0 || height <= 0) {
             // Minimised: zero extent cannot make a swapchain. Try again next
             // frame - the surface is still out of date, so nothing is lost.
@@ -1798,28 +1802,15 @@ namespace Prime::Atmosphere {
         int winW = 0, winH = 0;
         SDL_GetWindowSizeInPixels((SDL_Window*)window, &winW, &winH);
         if (winW > 0 && winH > 0 && ((uint32_t)winW != s.width || (uint32_t)winH != s.height)) {
-            // COALESCE: an interactive resize (or the compositor's animation of
-            // one) changes the size every frame. Rebuilding for every step is
-            // what makes resizing feel slow; instead remember the size and wait
-            // until it holds still for two frames, then rebuild ONCE. Frames
-            // skipped here present nothing, and the compositor shows the last
-            // frame scaled - cheap and smooth compared with dozens of rebuilds.
-            if (winW != s.pendingWidth || winH != s.pendingHeight) {
-                s.pendingWidth = winW;
-                s.pendingHeight = winH;
-                s.pendingStableFrames = 0;
-                return false;
-            }
-            if (++s.pendingStableFrames < 2) return false;
-            s.pendingWidth = 0;
-            s.pendingHeight = 0;
-            s.pendingStableFrames = 0;
-            RebuildSwapChain(s, window);
-            return false;               // fresh size, draw it next frame
+            // Rebuild and KEEP GOING: the rebuild is cheap now (pipelines and
+            // the other format-bound resources survive it), so this frame is
+            // drawn at the new size immediately instead of skipping a frame.
+            // An earlier version coalesced sizes and waited for the size to
+            // hold still - which froze the content during an interactive drag
+            // until the mouse paused. Drawing every step is what makes the
+            // window follow the mouse.
+            if (!RebuildSwapChain(s, window)) return false;
         }
-        s.pendingWidth = 0;
-        s.pendingHeight = 0;
-        s.pendingStableFrames = 0;
 
         // Wait for the PREVIOUS frame before touching the command buffer: the
         // GPU may still be reading it. The fence starts at 0, so the first frame
