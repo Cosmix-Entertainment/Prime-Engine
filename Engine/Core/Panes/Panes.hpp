@@ -52,6 +52,10 @@ namespace Prime::Panes {
         bool left = false, middle = false, right = false;
         float wheelX = 0.0f, wheelY = 0.0f;
         bool space = false, shift = false, ctrl = false;
+
+        // Key edges: true only on the poll where the key went down (auto-repeat
+        // ignored), cleared at the start of every Poll. Indexed by SDL scancode.
+        bool keyPressed[SDL_SCANCODE_COUNT] = {};
     };
 
     struct C {

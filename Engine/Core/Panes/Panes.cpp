@@ -220,11 +220,20 @@ namespace Prime::Panes {
         input.wheelX = 0.0f;
         input.wheelY = 0.0f;
 
+        // Key edges last only this poll; clear before collecting events.
+        for (int i = 0; i < SDL_SCANCODE_COUNT; ++i) input.keyPressed[i] = false;
+
         while (SDL_PollEvent(&event)) {
             if (event.type == SDL_EVENT_QUIT) {
                 // SDL turns SIGTERM/SIGINT into this event. Without reading it
                 // the signal is swallowed and the process runs forever.
                 quitRequested = true;
+            } else if (event.type == SDL_EVENT_KEY_DOWN) {
+                // Edge only: auto-repeat is ignored, so holding Ctrl+Z does
+                // not flood the undo stack.
+                if (!event.key.repeat && event.key.scancode < SDL_SCANCODE_COUNT) {
+                    input.keyPressed[event.key.scancode] = true;
+                }
             } else if (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
                 // Mark the window whose ID matches - not every window.
                 for (NWindow *w : gWindows) {
