@@ -983,6 +983,36 @@ static void pointer_dispatch_button(Wayland_Seat *seat, Uint8 sdl_button, bool d
         if (down) {
             seat->pointer.buttons_pressed |= SDL_BUTTON_MASK(sdl_button);
 
+            if (sdl_button == SDL_BUTTON_LEFT && window->hit_test_result == SDL_HITTEST_DRAGGABLE &&
+                window->sdlwindow->hit_test) {
+                // Double-click on a draggable hit-test region (borderless
+                // title bar): the press is consumed by ProcessHitTest to start
+                // a native move, so the app never sees it. Catch the second
+                // press here and toggle maximize/restore instead of starting
+                // another move - the OS titlebar double-click behaviour.
+                const Uint64 now = SDL_GetTicks();
+                const SDL_Point p = seat->pointer.last_motion;
+                const int dx = p.x - seat->pointer.last_draggable_press_point.x;
+                const int dy = p.y - seat->pointer.last_draggable_press_point.y;
+                if (seat->pointer.has_last_draggable_press &&
+                    now - seat->pointer.last_draggable_press_ticks <= 500 &&
+                    dx >= -8 && dx <= 8 && dy >= -8 && dy <= 8) {
+                    SDL_Window *sdl_window = window->sdlwindow;
+                    seat->pointer.has_last_draggable_press = false;
+                    if (sdl_window->flags & SDL_WINDOW_MAXIMIZED) {
+                        SDL_RestoreWindow(sdl_window);
+                    } else {
+                        SDL_MaximizeWindow(sdl_window);
+                    }
+                    return; // consume the press: no move, no app event
+                }
+                seat->pointer.has_last_draggable_press = true;
+                seat->pointer.last_draggable_press_ticks = now;
+                seat->pointer.last_draggable_press_point = p;
+            } else if (sdl_button == SDL_BUTTON_LEFT) {
+                seat->pointer.has_last_draggable_press = false;
+            }
+
             if (sdl_button == SDL_BUTTON_LEFT && ProcessHitTest(seat)) {
                 return; // don't pass this event on to app.
             }
@@ -1017,6 +1047,16 @@ static void pointer_dispatch_button(Wayland_Seat *seat, Uint8 sdl_button, bool d
                     seat->pointer.pending_frame.leave_surface = window->surface;
                 }
             }
+        }
+
+        // The matching press on a draggable region was consumed by the hit
+        // test; don't deliver a stray button-up for it. (Apps would see a
+        // release with no press, and an app-side double-click fallback could
+        // fire in addition to the toggle in pointer_dispatch_button above.)
+        if (!down && sdl_button == SDL_BUTTON_LEFT &&
+            window->sdlwindow->hit_test &&
+            window->hit_test_result == SDL_HITTEST_DRAGGABLE) {
+            return;
         }
 
         if (!ignore_click) {

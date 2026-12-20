@@ -203,6 +203,14 @@ struct Wayland_Seat
 
         SDL_MouseID sdl_id;
 
+        // Double-click on a DRAGGABLE hit-test region (e.g. a borderless
+        // window's title bar): the button-down is consumed to start a native
+        // move, so the app never sees it. Track the last draggable press to
+        // toggle maximize/restore on a second quick press near the same spot.
+        bool has_last_draggable_press;
+        Uint64 last_draggable_press_ticks;
+        SDL_Point last_draggable_press_point;
+
         // Information about axis events on the current frame
         struct
         {
