@@ -2324,6 +2324,22 @@ namespace Prime::Atmosphere {
                     line[n] = '\0';
                     printf("  |%s|\n", line);
                 }
+
+                // Raw frame dump for offline inspection (e.g. a coarse ASCII
+                // map of the layout, or converting to PNG).
+                {
+                    FILE* f = fopen("/tmp/cria_frame.ppm", "wb");
+                    if (f) {
+                        fprintf(f, "P6\n%u %u\n255\n", w, h);
+                        for (uint32_t y = 0; y < h; ++y) {
+                            for (uint32_t x = 0; x < w; ++x) {
+                                const uint8_t* p = &pixels[((size_t)y * w + x) * 4];
+                                fwrite(p, 1, 3, f);
+                            }
+                        }
+                        fclose(f);
+                    }
+                }
                 fflush(stdout);
             } else {
                 printf("[Atmosphere] [readback] ReadbackTextureToHostMemory failed (%d)\n", (int)rb);
