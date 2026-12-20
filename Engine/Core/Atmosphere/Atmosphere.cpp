@@ -578,7 +578,7 @@ namespace Prime::Atmosphere {
 
         // Slang-compiled SPIR-V, read as raw bytes. Binary mode matters on
         // Windows; harmless here, and correct either way.
-        std::ifstream file("Engine/Core/Atmosphere/Shaders/triangle.spv",
+        std::ifstream file(ShaderRoot() + "triangle.spv",
                            std::ios::binary | std::ios::ate);
         if (!file) {
             OS::IO::O::log("Atmosphere", "CreateTrianglePipeline", "cannot open triangle.spv");
@@ -806,7 +806,7 @@ namespace Prime::Atmosphere {
         core.UpdateDescriptorRanges(update, 2);
 
         // ---- THE PIPELINE ---------------------------------------------------
-        std::ifstream file("Engine/Core/Atmosphere/Shaders/composite.spv",
+        std::ifstream file(ShaderRoot() + "composite.spv",
                            std::ios::binary | std::ios::ate);
         if (!file) {
             OS::IO::O::log("Atmosphere", "CreateCompositeResources", "cannot open composite.spv");

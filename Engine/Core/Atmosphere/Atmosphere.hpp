@@ -6,6 +6,7 @@
 #include "../../../third_party/NRI/Include/Extensions/NRISwapChain.h"
 #include "../../../third_party/NRI/Include/Extensions/NRIHelper.h"
 #include <cstdint>
+#include <string>
 #include <unordered_map>
 #include "../OS/IO/O/log/log.hpp"
 
@@ -29,6 +30,16 @@ namespace Prime::Atmosphere {
 
     bool Initialize();
     void Deinitialize();
+
+    // Where the .spv shader files are read from. Defaults to the path relative
+    // to Prime-Engine's own root, which is the cwd of its own binary. An app
+    // that links Prime-Engine from elsewhere (a submodule, say) sets this to
+    // its copy's directory before Initialize, instead of the shader load
+    // failing silently on a path that only exists in the engine's repo.
+    static std::string& ShaderRoot() {
+        static std::string root = "Engine/Core/Atmosphere/Shaders/";
+        return root;
+    }
 
     // The device other subsystems draw through. nullptr until Initialize has
     // succeeded, so a caller checks before using it.
