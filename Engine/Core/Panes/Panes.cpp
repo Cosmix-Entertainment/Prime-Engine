@@ -14,6 +14,42 @@ namespace Prime::Panes {
     // user of it with an undefined symbol at link time.
     std::vector<NWindow*> C::gWindows;
 
+    namespace {
+
+        // Hit-test regions for a borderless window: every edge/corner within
+        // kEdge pixels resizes (native WM/compositor driven), and the strip
+        // below the top edge drags the window. The callback may fire at any
+        // time from any thread of the OS's choosing, so it allocates nothing.
+        constexpr int kBorderlessEdge = 6;
+        constexpr int kBorderlessDragStrip = 32;
+
+        SDL_HitTestResult SDLCALL BorderlessHitTest(SDL_Window *win,
+                                                    const SDL_Point *area,
+                                                    void *data) {
+            int w = 0, h = 0;
+            SDL_GetWindowSize(win, &w, &h);
+
+            bool left = area->x < kBorderlessEdge;
+            bool right = area->x >= w - kBorderlessEdge;
+            bool top = area->y < kBorderlessEdge;
+            bool bottom = area->y >= h - kBorderlessEdge;
+
+            if (top && left) return SDL_HITTEST_RESIZE_TOPLEFT;
+            if (top && right) return SDL_HITTEST_RESIZE_TOPRIGHT;
+            if (bottom && left) return SDL_HITTEST_RESIZE_BOTTOMLEFT;
+            if (bottom && right) return SDL_HITTEST_RESIZE_BOTTOMRIGHT;
+            if (left) return SDL_HITTEST_RESIZE_LEFT;
+            if (right) return SDL_HITTEST_RESIZE_RIGHT;
+            if (top) return SDL_HITTEST_RESIZE_TOP;
+            if (bottom) return SDL_HITTEST_RESIZE_BOTTOM;
+
+            // No titlebar: an invisible top strip is the window's move handle.
+            if (area->y < kBorderlessDragStrip) return SDL_HITTEST_DRAGGABLE;
+            return SDL_HITTEST_NORMAL;
+        }
+
+    } // namespace
+
     static std::string GetSDLVersion() {
         // SDL3 packs the version into ONE int as major*1000000 + minor*1000 +
         // patch, and SDL_version.h provides the extractors. SDL2 used bit
@@ -76,12 +112,29 @@ namespace Prime::Panes {
         // compositor refuses to resize it. Atmosphere tracks the new pixel
         // size every frame and rebuilds the swapchain, so the flag is all the
         // window needs to opt into resizing.
-        SDL_Window *sdlWindow = SDL_CreateWindow(title, width, height,
-            SDL_WINDOW_RESIZABLE | (noGl ? 0 : SDL_WINDOW_OPENGL));
+        //
+        // BORDERLESS: no OS titlebar (title, minimize/maximize/close). The
+        // hit-test callback installed below restores edge resizing and adds a
+        // top drag strip, so a borderless window stays fully usable.
+        SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE;
+        if (borderless) flags |= SDL_WINDOW_BORDERLESS;
+        if (!noGl) flags |= SDL_WINDOW_OPENGL;
+        SDL_Window *sdlWindow = SDL_CreateWindow(title, width, height, flags);
 
         if (!sdlWindow) {
             OS::IO::O::log("Panes", "Create Window", "SDL_CreateWindow failed '%s'", SDL_GetError());
             return nullptr;
+        }
+
+        if (borderless) {
+            if (SDL_SetWindowHitTest(sdlWindow, BorderlessHitTest, nullptr)) {
+                OS::IO::O::log("Panes", "Create Window",
+                    "Borderless: hit-test installed (edge %dpx resize, top %dpx drag strip)",
+                    kBorderlessEdge, kBorderlessDragStrip);
+            } else {
+                OS::IO::O::log("Panes", "Create Window",
+                    "Borderless: SDL_SetWindowHitTest failed '%s'", SDL_GetError());
+            }
         }
 
         SDL_GLContext gl = nullptr;

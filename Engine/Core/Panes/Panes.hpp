@@ -80,6 +80,16 @@ namespace Prime::Panes {
 
         void RenderWindow(NWindow *window);
 
+        // Borderless windows have no OS titlebar (no title, minimize/maximize/
+        // close). To keep them resizable and movable, CreateWindow installs an
+        // SDL hit-test callback: a thin border around every edge resizes via
+        // the native WM/compositor (xdg_toplevel_resize on Wayland,
+        // _NET_WM_MOVERESIZE on X11, WM_NCHITTEST on Windows), and a top drag
+        // strip moves the window. Default false: Prime apps keep decorations
+        // unless they opt in. Call before CreateWindow.
+        void SetBorderless(bool b) { borderless = b; }
+        bool GetBorderless() const { return borderless; }
+
         NWindow* CreateWindow(int width, int height, float r, float g, float b, const char *title = "Default");
         void DestroyWindow(NWindow *window);
 
@@ -88,6 +98,7 @@ namespace Prime::Panes {
             ~C() = default;
 
             InputState input;
+            bool borderless = false;
     };
 
 }
